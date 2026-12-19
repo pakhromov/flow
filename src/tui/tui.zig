@@ -1292,17 +1292,19 @@ fn dispatch_mouse(ctx: *anyopaque, coord: MouseEvent.Coord, cbor_msg: []const u8
 
 fn dispatch_scroll(self: *Self, scroll: MouseEvent.Scroll.Input) void {
     const pixels_per_step: f32 = @floatFromInt(self.config_.scroll_pixels_per_step);
-    const amt = self.scroll.scroll(scroll.unit, scroll.delta, pixels_per_step, self.config_.scroll_delta_multiplier);
-    if (scroll.mods.ctrl and scroll.mods.alt and scroll.delta.y != 0) {
-        if (comptime @hasDecl(renderer, "set_lineheight"))
-            if (amt.step.y != 0) command.executeName("adjust_lineheight", .fmt(.{-10 * amt.step.y})) catch {};
+    // a terminal reports scrolling in its own pixels, with its own multiplier applied
+    const delta_multiplier = if (comptime @hasField(renderer, "smooth")) 1 else self.config_.scroll_delta_multiplier;
+    const amt = self.scroll.scroll(scroll.unit, scroll.delta, pixels_per_step, delta_multiplier);
+    // only renderers that can change them take these, other renderers pass the
+    // modifiers on, for the ctrl bindings of mouse_scroll_fast and the like
+    if (comptime @hasDecl(renderer, "set_lineheight")) if (scroll.mods.ctrl and scroll.mods.alt and scroll.delta.y != 0) {
+        if (amt.step.y != 0) command.executeName("adjust_lineheight", .fmt(.{-10 * amt.step.y})) catch {};
         return;
-    }
-    if (scroll.mods.ctrl and scroll.delta.y != 0) {
-        if (comptime @hasDecl(renderer, "adjust_fontsize"))
-            if (amt.step.y != 0) self.rdr_.adjust_fontsize(@floatFromInt(-amt.step.y));
+    };
+    if (comptime @hasDecl(renderer, "adjust_fontsize")) if (scroll.mods.ctrl and scroll.delta.y != 0) {
+        if (amt.step.y != 0) self.rdr_.adjust_fontsize(@floatFromInt(-amt.step.y));
         return;
-    }
+    };
     if (amt.step.x == 0 and amt.step.y == 0 and amt.delta.x == 0 and amt.delta.y == 0 and scroll.phase != .stop)
         return;
     const event: MouseEvent.Scroll = .{
@@ -4672,6 +4674,67 @@ pub fn scroll_animation_timing_at(now: std.Io.Timestamp) @import("ScrollAnimatio
 pub fn scroll_delta_scale() f32 {
     if (comptime @hasDecl(renderer, "display_scale")) return rdr().display_scale();
     return 1;
+}
+
+/// The cell height for scrolling by pixels in a terminal with smooth scroll
+/// regions (kitty's OSC 2254), 1 when the terminal cannot scroll by pixels
+pub fn terminal_smooth_scroll_cell_h() u16 {
+    if (comptime @hasField(renderer, "smooth")) {
+        if (config().scroll_motion == .cells) return 1;
+        const r = rdr();
+        if (!r.detailed_mouse) return 1;
+        const size = r.cell_size() orelse return 1;
+        return @max(1, size.h);
+    }
+    return 1;
+}
+
+/// The first content row the terminal will show in the smooth scroll region of
+/// `key` when scrolled to `pos` pixels. Draw the region from this row.
+pub fn terminal_smooth_scroll_top(key: usize, pos: i64, cell_h: u16) usize {
+    if (comptime @hasField(renderer, "smooth")) return rdr().smooth.top(key, pos, cell_h);
+    const h: i64 = @max(1, cell_h);
+    return @intCast(@divFloor(@max(0, pos), h));
+}
+
+/// Request a smooth scroll region for this frame. `rect` (x, y, w, h) is in
+/// cells of the root screen, `top` is the row from `terminal_smooth_scroll_top`.
+pub fn terminal_smooth_scroll_region(key: usize, layer: ?*const renderer.Layer, rect: [4]i32, pos: i64, top: usize) void {
+    if (comptime @hasField(renderer, "smooth")) {
+        const x, const y, const w, const h = rect;
+        if (x < 0 or y < 0 or w <= 0 or h <= 0) return;
+        rdr().smooth.request(.{
+            .key = key,
+            .layer = layer,
+            .rect = .{ .x = @intCast(x), .y = @intCast(y), .w = @intCast(w), .h = @intCast(h) },
+            .pos = pos,
+            .top = top,
+        });
+    }
+}
+
+/// Where content row 0 of the smooth scroll region of `key` was drawn in the
+/// last frame, in pixels relative to the top of the region, null without one
+pub fn terminal_smooth_scroll_origin(key: usize) ?i64 {
+    if (comptime @hasField(renderer, "smooth")) {
+        if (terminal_smooth_scroll_cell_h() <= 1) return null;
+        return rdr().smooth.origin(key);
+    }
+    return null;
+}
+
+/// How far the last frame showed the smooth scroll region of `key` from the
+/// position requested, in pixels, see `SmoothScroll.snap`
+pub fn terminal_smooth_scroll_snap(key: usize) i64 {
+    if (comptime @hasField(renderer, "smooth")) return rdr().smooth.snap(key);
+    return 0;
+}
+
+/// Whether the smooth scroll region of `key` should move to a whole row, see
+/// `SmoothScroll.settle`
+pub fn terminal_smooth_scroll_settle(key: usize) bool {
+    if (comptime @hasField(renderer, "smooth")) return rdr().smooth.settle(key);
+    return false;
 }
 
 pub fn scroll_cell_size() renderer.Layer.CellSize {

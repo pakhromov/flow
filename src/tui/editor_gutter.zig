@@ -203,6 +203,10 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
     defer frame.deinit();
     const widget_plane = self.plane;
     defer self.plane = widget_plane;
+    // drawn from the same row as the text it shares a smooth scroll region of the terminal with
+    const view_top = self.view_top;
+    defer self.view_top = view_top;
+    if (self.editor.smooth_top) |top| self.view_top = @intCast(top);
     self.scroll_layer.prepare(&widget_plane, widget_plane.dim_y() + @intFromBool(self.editor.scroll_offset() > 0), widget_plane.dim_x());
     self.plane = self.scroll_layer.plane;
     self.plane.set_base_style(theme.editor);
@@ -491,7 +495,7 @@ fn focus_editor(self: *Self) void {
 }
 
 fn editor_row(self: *Self, coord: MouseEvent.Coord) i32 {
-    return coord.to_cell(self.scroll_layer.geometry(&self.plane)).row;
+    return coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane))).row;
 }
 
 fn primary_click(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
@@ -528,7 +532,7 @@ const menu: Menu = .{ .items = &.{
 } };
 
 fn is_code_action_indicator(self: *const Self, coord: MouseEvent.Coord) bool {
-    const cell = coord.to_cell(self.scroll_layer.geometry(&self.plane));
+    const cell = coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane)));
     const y = self.code_action_indicator_y() orelse return false;
     return cell.col == 0 and cell.row == y;
 }
@@ -536,7 +540,7 @@ fn is_code_action_indicator(self: *const Self, coord: MouseEvent.Coord) bool {
 /// the change whose diff symbol is under the mouse
 fn change_at(self: *const Self, coord: MouseEvent.Coord) ?Diff {
     if (!tui.config().gutter_diffs) return null;
-    const cell = coord.to_cell(self.scroll_layer.geometry(&self.plane));
+    const cell = coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane)));
     if (cell.row < 0 or cell.col < 0 or cell.col != @as(i32, self.plane.dim_x()) - 1) return null;
     return self.editor.get_change_at(self.view_top + @as(usize, @intCast(cell.row)));
 }

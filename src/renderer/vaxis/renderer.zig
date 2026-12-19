@@ -22,6 +22,8 @@ pub const style = @import("style.zig").StyleBits;
 pub const styles = @import("style.zig");
 pub const GraphemeCache = @import("GraphemeCache.zig");
 pub const compose = @import("compose.zig");
+pub const SmoothScroll = @import("smooth_scroll.zig");
+const kitty_input = @import("kitty_input.zig");
 
 const Self = @This();
 pub const renderer_name = "terminal";
@@ -55,6 +57,14 @@ last_mouse: ?MouseEvent.Event = null,
 held_button: MouseEvent.Button = .none,
 queries_done: bool,
 paste_queries: std.ArrayList(PasteQuery) = .empty,
+
+/// kitty smooth scrolling protocol regions
+smooth: SmoothScroll = .{},
+smooth_buffer: std.Io.Writer.Allocating,
+/// the terminal knows detailed mouse events (mode 5523)
+detailed_mouse_supported: bool = false,
+/// mouse events are reported as detailed mouse events
+detailed_mouse: bool = false,
 
 bracketed_paste: bool = false,
 bracketed_paste_buffer: std.Io.Writer.Allocating,
@@ -123,6 +133,7 @@ pub fn init(allocator: std.mem.Allocator, handler_ctx: *anyopaque, no_alternate:
         .event_buffer = .init(allocator),
         .input_buffer = .init(allocator),
         .bracketed_paste_buffer = .init(allocator),
+        .smooth_buffer = .init(allocator),
         .handler_ctx = handler_ctx,
         .logger = log.logger(log_name),
         .loop = undefined,
@@ -137,9 +148,11 @@ pub fn deinit(self: *Self) void {
         self.crash_cleanup = null;
     }
     self.loop.stop();
+    self.reset_kitty_modes();
     self.vx.deinit(self.allocator, self.tty.writer());
     self.tty.deinit();
     self.allocator.free(self.tty_buffer);
+    self.smooth_buffer.deinit();
     self.bracketed_paste_buffer.deinit();
     self.paste_queries.deinit(self.allocator);
     self.input_buffer.deinit();
@@ -172,6 +185,7 @@ fn resolve_layer_origin(std_plane: Plane, layer: *Layer, target: Layer.Target, p
 
 fn restore_terminal_on_crash(ctx: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(ctx));
+    self.reset_kitty_modes();
     self.vx.deinit(self.allocator, self.tty.writer());
     self.tty.deinit();
 }
@@ -191,6 +205,8 @@ pub fn run(self: *Self, render_pid: ?@import("thespian").pid_ref) Error!void {
         self.sigwinch() catch return error.TtyWriteError;
     }
     self.vx.setBracketedPaste(self.tty.writer(), true) catch return error.TtyWriteError;
+    // before the queries of vaxis, so the replies arrive before the reply to its DA1 query
+    self.tty.writer().writeAll(SmoothScroll.queries ++ "\x1b[?5523$p") catch return error.TtyWriteError;
     self.vx.queryTerminalSend(self.tty.writer()) catch return error.TtyWriteError;
 
     if (!self.config_enable_terminal_cursor)
@@ -221,8 +237,22 @@ pub fn render(self: *Self, focused: bool) !?i64 {
         .col = self.vx.screen.cursor.col,
         .shape = self.vx.screen.cursor_shape,
     } else null;
-    try self.vx.render(self.tty.writer());
-    try self.tty.writer().flush();
+    const tty = self.tty.writer();
+    self.smooth_buffer.clearRetainingCapacity();
+    const cell_h: u16 = if (self.cell_size()) |size| size.h else 1;
+    // region commands go in the same synchronized update as the rows they expose
+    const scrolled = try self.smooth.apply(&self.smooth_buffer.writer, &self.vx.screen, &self.vx.screen_last, frame.targets, order, cell_h);
+    if (scrolled) {
+        try tty.writeAll(vaxis.ctlseqs.sync_set);
+        try tty.writeAll(self.smooth_buffer.written());
+    }
+    // vaxis ends its own synchronized update and flushes when it draws cells,
+    // which ends this one too, and writes nothing otherwise
+    try self.vx.render(tty);
+    if (tty.buffered().len > 0) {
+        if (scrolled) try tty.writeAll(vaxis.ctlseqs.sync_reset);
+        try tty.flush();
+    }
     frame.reset_cursors();
     self.targets.clearRetainingCapacity();
     return null;
@@ -268,6 +298,8 @@ pub fn sigwinch(self: *Self) !void {
 
 fn resize(self: *Self, ws: vaxis.Winsize) error{ TtyWriteError, OutOfMemory, WriteFailed }!void {
     self.vx.resize(self.allocator, self.tty.writer(), ws) catch return error.TtyWriteError;
+    // the terminal removes all smooth scroll regions on resize
+    self.smooth.forget();
     self.vx.queueRefresh();
     try self.sync_pixel_mouse();
     if (self.dispatch_event) |f| f(self.handler_ctx, try self.fmtmsg(.{"resize"}));
@@ -310,6 +342,8 @@ pub fn process_renderer_event(self: *Self, msg: []const u8) Error!void {
     var text_: []const u8 = undefined;
     if (!try cbor.match(msg, .{ "RDR", cbor.extract(&input_), cbor.extract(&text_) }))
         return error.UnexpectedRendererEvent;
+    if (std.mem.eql(u8, input_, "kitty"))
+        return self.process_kitty_event(std.mem.bytesAsValue(kitty_input.Event, text_).*);
     const text = if (text_.len > 0) text_ else null;
     const event = std.mem.bytesAsValue(vaxis.Event, input_);
     switch (event.*) {
@@ -447,6 +481,13 @@ pub fn process_renderer_event(self: *Self, msg: []const u8) Error!void {
             self.vx.enableDetectedFeatures(self.tty.writer()) catch |e| self.logger.err("enable features", e);
             self.vx.setMouseMode(self.tty.writer(), true) catch return error.TtyWriteError;
             try self.sync_pixel_mouse();
+            if (self.detailed_mouse_supported and self.smooth.max > 0 and self.smooth.absolute) {
+                const tty = self.tty.writer();
+                tty.print("\x1b[?{d}h", .{kitty_input.detailed_mouse_mode}) catch return error.TtyWriteError;
+                tty.flush() catch return error.TtyWriteError;
+                self.detailed_mouse = true;
+                self.logger.print("smooth scrolling enabled", .{});
+            }
             self.logger.print("capability queries complete", .{});
             if (self.dispatch_event) |f| f(self.handler_ctx, try self.fmtmsg(.{"capability_detection_complete"}));
         },
@@ -472,6 +513,134 @@ pub fn process_renderer_event(self: *Self, msg: []const u8) Error!void {
             self.logger.print("multi cursor capability detected", .{});
             self.vx.caps.multi_cursor = true;
         },
+    }
+}
+
+fn reset_kitty_modes(self: *Self) void {
+    const tty = self.tty.writer();
+    if (self.detailed_mouse) tty.print("\x1b[?{d}l", .{kitty_input.detailed_mouse_mode}) catch {};
+    self.detailed_mouse = false;
+    self.smooth.remove_all_regions(tty);
+}
+
+fn process_kitty_event(self: *Self, event: kitty_input.Event) Error!void {
+    switch (event) {
+        .smooth_scroll => |reply| {
+            if (reply.e == 0 and reply.n > 0) {
+                self.smooth.max = std.math.lossyCast(u16, reply.n);
+                self.logger.print("smooth scrolling capability detected ({d} regions)", .{reply.n});
+            }
+            if (reply.e == 's' and reply.has_P) {
+                self.smooth.absolute = true;
+                self.logger.print("smooth scrolling to absolute positions capability detected", .{});
+            }
+        },
+        .mode_report => |report| {
+            if (report.value != 1 and report.value != 2) return;
+            self.detailed_mouse_supported = true;
+            self.logger.print("detailed mouse events capability detected", .{});
+        },
+        .mouse => |mouse| try self.process_detailed_mouse(mouse),
+    }
+}
+
+fn process_detailed_mouse(self: *Self, m: kitty_input.Mouse) Error!void {
+    // keyboard protocol encoding: one plus shift=1, alt=2, ctrl=4, super=8
+    const bits = m.mods -| 1;
+    var mouse_mods = self.mods;
+    mouse_mods.shift = bits & 1 != 0;
+    mouse_mods.alt = bits & 2 != 0;
+    mouse_mods.ctrl = bits & 4 != 0;
+    try self.sync_mod_state(0, mouse_mods);
+    const mods: MouseEvent.Modifiers = .{
+        .shift = mouse_mods.shift,
+        .alt = mouse_mods.alt,
+        .ctrl = mouse_mods.ctrl,
+        .super = bits & 8 != 0,
+    };
+    const coord: MouseEvent.Coord = if (self.cell_size() != null)
+        .{ .x = std.math.lossyCast(i32, m.px), .y = std.math.lossyCast(i32, m.py) }
+    else
+        .{ .x = std.math.lossyCast(i32, m.x - 1), .y = std.math.lossyCast(i32, m.y - 1) };
+    switch (m.type) {
+        // press and release
+        1, 2 => {
+            const button: MouseEvent.Button = switch (m.extra[0]) {
+                1 => .left,
+                2 => .middle,
+                3 => .right,
+                4 => .button_8,
+                5 => .button_9,
+                6 => .button_10,
+                7 => .button_11,
+                else => return,
+            };
+            if (m.type == 2) {
+                self.held_button = .none;
+                return self.send_mouse(.{ .release, button, coord, mods });
+            }
+            switch (button) {
+                .left, .middle, .right => self.held_button = button,
+                else => {},
+            }
+            try self.send_mouse(.{ .press, button, coord, mods });
+        },
+        // motion, a drag while a button is held down
+        3 => {
+            const held: MouseEvent.Button = if (m.buttons & 1 != 0)
+                .left
+            else if (m.buttons & 2 != 0)
+                .middle
+            else if (m.buttons & 4 != 0)
+                .right
+            else
+                .none;
+            try self.send_mouse(if (held == .none) .{ .motion, .none, coord, mods } else .{ .drag, held, coord, mods });
+        },
+        4 => try self.process_detailed_scroll(m, coord, mods),
+        // the mouse left the window
+        6 => {
+            self.last_mouse = null;
+            if (self.dispatch_event) |f| f(self.handler_ctx, try self.fmtmsg(.{"mouse_leave"}));
+        },
+        else => {},
+    }
+}
+
+fn process_detailed_scroll(self: *Self, m: kitty_input.Mouse, coord: MouseEvent.Coord, mods: MouseEvent.Modifiers) Error!void {
+    const dispatch = self.dispatch_mouse orelse return;
+    // dx ; dy ; unit ; source ; phase ; flags
+    const dx, const dy, const unit, const source, const phase, const flags = m.extra;
+    const pixels = unit == 2;
+    // wheel deltas are in 1/120 of a click, pixels are screen pixels, which
+    // the terminal's own scroll multiplier applies to
+    const scale: f32 = if (!pixels)
+        1.0 / 120.0
+    else if (m.multiplier > 0)
+        @as(f32, @floatFromInt(m.multiplier)) / 1000.0
+    else
+        1;
+    var input_: MouseEvent.Scroll.Input = .{
+        .coord = coord,
+        .mods = mods,
+        .source = switch (source) {
+            1, 4 => .wheel,
+            2 => .finger,
+            3 => .continuous,
+            else => .unknown,
+        },
+        .phase = if (flags & 1 != 0) .momentum else if (phase == 3) .stop else .move,
+        .axis = .y,
+        .unit = if (pixels) .pixels else .steps,
+    };
+    if (dy != 0 or (dx == 0 and input_.phase == .stop)) {
+        input_.delta = .{ .x = 0, .y = @as(f32, @floatFromInt(dy)) * scale };
+        dispatch(self.handler_ctx, coord, try self.fmtmsg(.{ "scroll_input", input_ }));
+    }
+    if (dx != 0) {
+        input_.axis = .x;
+        input_.delta = .{ .x = @as(f32, @floatFromInt(dx)) * scale, .y = 0 };
+        dispatch(self.handler_ctx, coord, try self.fmtmsg(.{ "scroll_input", input_ }));
     }
 }
 
@@ -536,7 +705,7 @@ pub fn cell_size(self: *const Self) ?Layer.CellSize {
 }
 
 pub fn pixel_mouse(self: *const Self) bool {
-    return self.vx.state.pixel_mouse;
+    return self.vx.state.pixel_mouse or (self.detailed_mouse and self.cell_size() != null);
 }
 
 var xtversion_buffer: [128]u8 = undefined;
@@ -907,24 +1076,38 @@ const Loop = struct {
                         n = n + n_;
                         need_read = false;
                     }
-                    const result = if (kitty_keyboard and n == 1 and buf[0] == 0x1b)
-                        vaxis.Parser.Result{ .event = null, .n = 0 }
-                    else
-                        try parser.parse(buf[0..n], a);
-                    if (result.n == 0) {
-                        need_read = true;
-                        continue;
-                    }
-                    if (result.event) |event| {
-                        if (event == .cap_kitty_keyboard) kitty_keyboard = true;
-                        self.postEvent(event);
-                    }
-                    if (result.n < n) {
+                    // sequences of kitty protocols that vaxis does not parse
+                    const consumed: usize = switch (kitty_input.parse(buf[0..n])) {
+                        .incomplete => {
+                            need_read = true;
+                            continue;
+                        },
+                        .event => |ev| blk: {
+                            self.pid.send(.{ "RDR", "kitty", std.mem.asBytes(&ev.event) }) catch @panic("send RDR event failed");
+                            break :blk ev.n;
+                        },
+                        .none => blk: {
+                            const result = if (kitty_keyboard and n == 1 and buf[0] == 0x1b)
+                                vaxis.Parser.Result{ .event = null, .n = 0 }
+                            else
+                                try parser.parse(buf[0..n], a);
+                            if (result.n == 0) {
+                                need_read = true;
+                                continue;
+                            }
+                            if (result.event) |event| {
+                                if (event == .cap_kitty_keyboard) kitty_keyboard = true;
+                                self.postEvent(event);
+                            }
+                            break :blk result.n;
+                        },
+                    };
+                    if (consumed < n) {
                         const buf_move = try a.alloc(u8, buf.len);
-                        @memcpy(buf_move[0 .. n - result.n], buf[result.n..n]);
+                        @memcpy(buf_move[0 .. n - consumed], buf[consumed..n]);
                         a.free(buf);
                         buf = buf_move;
-                        n = n - result.n;
+                        n = n - consumed;
                     } else {
                         n = 0;
                     }

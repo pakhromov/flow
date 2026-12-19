@@ -54,9 +54,44 @@ test "scroll_animation a new glide continues from the current position" {
     // 25ms after the previous glide, so this one takes 25ms
     anim.glide_to(.at(20), timing(10_025));
     try eq(Pos.at(5), at_ms(&anim, 10_025));
-    // 12ms of 25ms, 100px + 0.48 * 300px = 244px
-    try eq(Pos{ .cell = 12, .offset = 4 }, at_ms(&anim, 10_037));
+    // it keeps the speed of the previous glide, 4px/ms, instead of starting
+    // at the 12px/ms of a linear 300px in 25ms: the carried motion of -200px
+    // fades out, 12ms of 25ms, 100px + 0.48 * 300px - 200px * 0.48 * 0.52^2 = 218px
+    try eq(Pos{ .cell = 10, .offset = 18 }, at_ms(&anim, 10_037));
     try eq(Pos.at(20), at_ms(&anim, 10_050));
+}
+
+test "scroll_animation a new glide keeps the speed of the running one" {
+    const curves = [_]ScrollAnimation.Curve{ .linear, .ease_out_quad, .ease_out_cubic, .ease_in_out_cubic };
+    for (curves) |curve| {
+        var anim: ScrollAnimation = .{};
+        anim.fit(cell_px);
+        const t: ScrollAnimation.Timing = .{ .now_us = 10_000 * us_per_ms, .min_lag_ms = 100, .max_lag_ms = 200, .curve = curve };
+        anim.glide_to(.at(5), t);
+        const now: i64 = 10_050 * us_per_ms;
+        const old = anim.motion.glide;
+        anim.glide_to(.at(10), .{ .now_us = now, .min_lag_ms = 100, .max_lag_ms = 200, .curve = curve });
+        const new = anim.motion.glide;
+        try std.testing.expectApproxEqAbs(old.velocity_at(now, cell_px), new.velocity_at(now, cell_px), 1e-9);
+        try std.testing.expectApproxEqAbs(old.px_at(now, cell_px), new.px_at(now, cell_px), 0.5);
+        // it reaches its destination without passing it or moving back
+        var prev = new.px_at(now, cell_px);
+        var at = now;
+        while (at <= now + new.duration_us) : (at += us_per_ms) {
+            const px = new.px_at(at, cell_px);
+            try expect(px >= prev and px <= 10 * cell_px);
+            prev = px;
+        }
+        try eq(Pos.at(10), new.pos_at(now + new.duration_us, cell_px));
+    }
+}
+
+test "scroll_animation a glide to the same destination keeps running" {
+    var anim: ScrollAnimation = .{};
+    anim.glide_to(.at(5), timing(10_000));
+    const start = anim.motion.glide.start_us;
+    anim.glide_to(.at(5), timing(10_020));
+    try eq(start, anim.motion.glide.start_us);
 }
 
 test "scroll_animation quick repeats shorten the glide" {
@@ -126,5 +161,74 @@ test "scroll_animation curves at the start, the middle and the end" {
         try eq(0.0, ScrollAnimation.ease(c[0], 0));
         try std.testing.expectApproxEqAbs(c[1], ScrollAnimation.ease(c[0], 0.5), 1e-9);
         try eq(1.0, ScrollAnimation.ease(c[0], 1));
+    }
+}
+
+test "scroll_animation reversing a glide stays between its ends" {
+    var anim: ScrollAnimation = .{};
+    anim.fit(1);
+    const t = struct {
+        fn at(now_ms: i64) ScrollAnimation.Timing {
+            return .{ .now_us = now_ms * us_per_ms, .min_lag_ms = 300, .max_lag_ms = 300, .curve = .linear };
+        }
+    };
+    anim.glide_to(.at(100), t.at(10_000));
+    anim.glide_to(.at(97), t.at(10_297));
+    const glide = anim.motion.glide;
+    var now: i64 = 10_297 * us_per_ms;
+    var prev = glide.px_at(now, 1);
+    while (now <= 10_297 * us_per_ms + glide.duration_us) : (now += us_per_ms) {
+        const px = glide.px_at(now, 1);
+        try expect(px <= prev and px >= 97 and px <= 100);
+        prev = px;
+    }
+    try eq(Pos.at(97), glide.pos_at(now, 1));
+}
+
+test "scroll_animation clamping a glide that carries motion stays between its ends" {
+    var anim: ScrollAnimation = .{};
+    anim.fit(1);
+    const t = struct {
+        fn at(now_ms: i64) ScrollAnimation.Timing {
+            return .{ .now_us = now_ms * us_per_ms, .min_lag_ms = 100, .max_lag_ms = 100, .curve = .linear };
+        }
+    };
+    anim.glide_to(.at(10), t.at(10_000));
+    anim.glide_to(.at(20), t.at(10_010));
+    try expect(anim.motion.glide.carry_px != 0);
+    anim.clamp(.at(2));
+    const glide = anim.motion.glide;
+    var now: i64 = 10_010 * us_per_ms;
+    var prev = glide.px_at(now, 1);
+    try expect(prev >= 1);
+    while (now <= glide.start_us + glide.duration_us) : (now += us_per_ms) {
+        const px = glide.px_at(now, 1);
+        try expect(px >= prev and px <= 2);
+        prev = px;
+    }
+    try eq(Pos.at(2), glide.pos_at(now, 1));
+}
+
+test "scroll_animation retargeting a glide that carries motion stays between its ends" {
+    var anim: ScrollAnimation = .{};
+    anim.fit(1);
+    const t = struct {
+        fn at(now_ms: i64) ScrollAnimation.Timing {
+            return .{ .now_us = now_ms * us_per_ms, .min_lag_ms = 100, .max_lag_ms = 100, .curve = .linear };
+        }
+    };
+    anim.glide_to(.at(10), t.at(10_000));
+    anim.glide_to(.at(20), t.at(10_010));
+    anim.update(10_020 * us_per_ms, 1);
+    const at_update = anim.pos;
+    anim.retarget(.at(12));
+    const glide = anim.motion.glide;
+    try eq(at_update, glide.from);
+    var now: i64 = glide.start_us;
+    var prev = glide.px_at(now, 1);
+    while (now <= glide.start_us + glide.duration_us) : (now += us_per_ms) {
+        const px = glide.px_at(now, 1);
+        try expect(px >= prev and px <= 12);
+        prev = px;
     }
 }

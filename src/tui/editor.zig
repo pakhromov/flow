@@ -305,6 +305,12 @@ pub const Editor = struct {
     hscroll_anim: ScrollAnimation = .{},
     hscroll_px_rest: f32 = 0,
     view_px: struct { usize, usize } = .{ 0, 0 },
+    /// the row drawn first while the terminal scrolls the view by pixels
+    smooth_top: ?usize = null,
+    /// the position in pixels of the terminal's smooth scroll region of the view
+    smooth_pos: i64 = 0,
+    /// the buffer content drawn last while the terminal scrolls the view by pixels
+    smooth_root: ?Buffer.Root = null,
 
     render_whitespace: WhitespaceMode,
     indent_size: usize,
@@ -1028,8 +1034,18 @@ pub const Editor = struct {
     }
 
     pub fn content_geometry(self: *const Self) MouseEvent.Geometry {
-        if (self.scroll_layer) |*sl| return sl.geometry(&self.plane);
+        if (self.scroll_layer) |*sl| return self.terminal_smooth_geometry(sl.geometry(&self.plane));
         return self.plane.mouse_geometry();
+    }
+
+    /// Move the origin of `geom` to where the terminal drew row `view.row` of
+    /// the smooth scroll region of the view, which is shifted by a part of a row
+    pub fn terminal_smooth_geometry(self: *const Self, geom: MouseEvent.Geometry) MouseEvent.Geometry {
+        const origin = tui.terminal_smooth_scroll_origin(@intFromPtr(self)) orelse return geom;
+        var result = geom;
+        const row_px = @as(i64, @intCast(self.view.row)) * geom.cell_height;
+        result.origin_y += std.math.lossyCast(i32, origin + row_px);
+        return result;
     }
 
     pub fn scroll_offset(self: *const Self) u16 {
@@ -1050,7 +1066,9 @@ pub const Editor = struct {
     }
 
     fn scroll_cell_h(self: *const Self) u16 {
-        return if (self.scroll_layer != null) tui.scroll_cell_size().h else 1;
+        if (self.scroll_layer == null) return 1;
+        const cell_h = tui.scroll_cell_size().h;
+        return if (cell_h > 1) cell_h else tui.terminal_smooth_scroll_cell_h();
     }
 
     fn scroll_cell_w(self: *const Self) u16 {
@@ -1107,6 +1125,45 @@ pub const Editor = struct {
         self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(std.math.clamp(px, 0, max), cell_h));
         self.view.row = self.scroll_anim.pos.cell;
         tui.need_render(@src());
+    }
+
+    /// The row to draw first in the terminal's smooth scroll region of the view.
+    /// The row shown partially at the edge is drawn by the terminal from the
+    /// rows it kept, so it goes stale when the text changes: settle on a whole
+    /// row then. Changes to the other rows are noticed by the terminal region,
+    /// but not changes to the partial row only, such as edits.
+    fn update_terminal_smooth_scroll(self: *Self) void {
+        const cell_h = tui.terminal_smooth_scroll_cell_h();
+        if (cell_h <= 1 or self.scroll_layer == null) {
+            self.smooth_top = null;
+            return;
+        }
+        // continue from where the last frame showed the view, when it was shown
+        // at a whole row instead of where it was requested
+        const snap = tui.terminal_smooth_scroll_snap(@intFromPtr(self));
+        if (snap != 0 and !self.scroll_anim.animating()) {
+            const px = std.math.clamp(self.scroll_anim.pos.to_px(cell_h) + snap, 0, ScrollAnimation.Pos.at(self.max_view_row()).to_px(cell_h));
+            self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(px, cell_h));
+            self.view.row = self.scroll_anim.pos.cell;
+        }
+        const pos = self.scroll_anim.pos;
+        const root = self.buf_root() catch null;
+        defer self.smooth_root = root;
+        if (!self.scroll_anim.animating() and pos.offset > 0) {
+            const nearest = @min(pos.cell + @intFromBool(pos.offset * 2 >= cell_h), self.max_view_row());
+            if (root != self.smooth_root) {
+                // at once, the text moves anyway
+                self.scroll_anim.jump_to(.at(nearest));
+                self.view.row = nearest;
+            } else if (tui.terminal_smooth_scroll_settle(@intFromPtr(self))) {
+                self.scroll_anim.glide_to(.at(nearest), tui.scroll_animation_timing());
+                tui.need_render(@src());
+            }
+        }
+        const pos_now = self.scroll_anim.pos;
+        const row_px = @as(i64, @intCast(self.view.row)) * cell_h;
+        self.smooth_pos = if (pos_now.cell == self.view.row) row_px + pos_now.offset else row_px;
+        self.smooth_top = tui.terminal_smooth_scroll_top(@intFromPtr(self), self.smooth_pos, cell_h);
     }
 
     pub fn scroll_by_px(self: *Self, delta: f32) void {
@@ -1735,6 +1792,7 @@ pub const Editor = struct {
 
     pub fn update(self: *Self) void {
         self.update_scroll();
+        self.update_terminal_smooth_scroll();
         self.update_event() catch {};
         if (self.diagnostic_hover_pending) |pos| if (!self.scroll_anim.animating()) {
             self.diagnostic_hover_pending = null;
@@ -1748,6 +1806,10 @@ pub const Editor = struct {
         defer frame.deinit();
         const widget_plane = self.plane;
         defer self.plane = widget_plane;
+        // the terminal decides which row is in the first row of a smooth scroll region
+        const view_row = self.view.row;
+        defer self.view.row = view_row;
+        if (self.smooth_top) |top| self.view.row = top;
         if (self.scroll_layer) |*sl| {
             sl.prepare(&widget_plane, widget_plane.dim_y() + @intFromBool(self.scroll_offset() > 0), widget_plane.dim_x() + @intFromBool(self.hscroll_anim.pos.offset > 0));
             self.plane = sl.plane;
@@ -2616,22 +2678,51 @@ pub const Editor = struct {
         }
     }
 
+    /// The column of the first character of the line above the view, which is
+    /// the end of its leading whitespace, at most max_col, 0 for the first line
+    fn indent_above_view(self: *const Self, max_col: usize) usize {
+        if (self.view.row == 0) return 0;
+        const root = self.buf_root() catch return 0;
+        const Ctx = struct {
+            col: usize = 0,
+            max_col: usize,
+            fn walker(ctx_: *anyopaque, egc: []const u8, wcwidth: usize, _: Buffer.Metrics) Buffer.Walker {
+                const ctx: *@This() = @ptrCast(@alignCast(ctx_));
+                if (egc[0] != ' ' and egc[0] != '\t') return Buffer.Walker.stop;
+                ctx.col += wcwidth;
+                return if (ctx.col >= ctx.max_col) Buffer.Walker.stop else Buffer.Walker.keep_walking;
+            }
+        };
+        var ctx: Ctx = .{ .max_col = max_col };
+        root.walk_egc_forward(self.view.row - 1, Ctx.walker, &ctx, self.metrics) catch {};
+        return @min(ctx.col, max_col);
+    }
+
     fn render_whitespace_map(self: *Self, theme: *const Widget.Theme, cell_map: CellMap) !void {
         const col_offset = self.view.col;
         const char = whitespace.char;
         const frame = tracy.initZone(@src(), .{ .name = "editor whitespace map" });
         defer frame.deinit();
-        var curr_indent: usize = 0;
+        // a blank first row gets the indent guides of the line above the view,
+        // as when it is further down, which the terminal's smooth scrolling
+        // relies on
+        const first_row_blank = cell_map.rows > 0 and cell_map.get_yx(0, 0).cell_type == .eol;
+        var curr_indent: usize = if (self.render_whitespace == .indent and first_row_blank)
+            self.indent_above_view(col_offset + cell_map.cols) -| col_offset
+        else
+            0;
         var prev_indent: usize = 0;
         for (0..cell_map.rows) |y| {
             var leading = true;
             var leading_space = false;
             var tab_error = false;
             prev_indent = curr_indent;
+            // whitespace beyond the view counts as indented to its width, as for
+            // the line above the view
             curr_indent = for (0..cell_map.cols) |x| switch (cell_map.get_yx(y, x).cell_type) {
                 .empty, .character, .eol => break x,
                 else => {},
-            } else 0;
+            } else cell_map.cols;
             const is_blank = cell_map.get_yx(y, 0).cell_type == .eol;
             for (0..cell_map.cols) |x| {
                 const cell_map_entry = cell_map.get_yx(y, x);
@@ -10205,6 +10296,7 @@ pub const EditorWidget = struct {
     }
 
     pub fn render(self: *Self, theme: *const Widget.Theme) bool {
+        self.request_terminal_smooth_scroll_region();
         const more = self.editor.render(theme, self.focused and tui.is_mainview_focused(), root_mod.get_now());
         if (self.scrollbar) |sb| self.editor.update_scrollbar(sb);
         return more;
@@ -10312,12 +10404,30 @@ pub const EditorWidget = struct {
         return true;
     }
 
+    /// the gutter and the text scroll together in one region of the terminal
+    fn request_terminal_smooth_scroll_region(self: *Self) void {
+        const top = self.editor.smooth_top orelse return;
+        const plane = &self.editor.plane;
+        const y, var x = plane.global_yx();
+        var w: i32 = plane.dim_x();
+        if (self.gutter) |gutter| if (gutter.plane.dim_x() > 0) {
+            const gutter_y, const gutter_x = gutter.plane.global_yx();
+            const gutter_w: i32 = gutter.plane.dim_x();
+            if (gutter_y != y or gutter.plane.dim_y() != plane.dim_y() or gutter_x + gutter_w != x) return;
+            x = gutter_x;
+            w += gutter_w;
+        };
+        tui.terminal_smooth_scroll_region(@intFromPtr(&self.editor), plane.layer, .{ x, y, w, plane.dim_y() }, self.editor.smooth_pos, top);
+    }
+
     fn receive_scroll(self: *Self, e: MouseEvent.Scroll) bool {
         switch (e.source) {
             .finger, .continuous => {},
             .unknown, .wheel => return false,
         }
         if (self.editor.scroll_cell_h() <= 1) return false;
+        // the terminal scrolls by pixels vertically only
+        if ((e.axis == .x or tui.mouse_actions(e.mods).alt_scroll) and self.editor.scroll_cell_w() <= 1) return false;
         const scale = tui.scroll_delta_scale();
         if (e.axis == .x) {
             self.editor.scroll_by_px_x(@as(f32, @floatFromInt(e.amount.delta.x)) * scale);

@@ -1585,6 +1585,37 @@ pub fn build_exe(
         break :blk b.addRunArtifact(tests);
     };
 
+    const smooth_scroll_test_run_cmd = blk: {
+        const tests = b.addTest(.{
+            .name = "test-smooth_scroll",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/renderer/vaxis/smooth_scroll.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .filters = test_filters,
+        });
+        tests.root_module.addImport("vaxis", vaxis_mod);
+        tests.root_module.addImport("TypedInt", TypedInt_mod);
+        tests.root_module.addImport("SessionContext", SessionContext_mod);
+        if (install_tests) b.installArtifact(tests);
+        break :blk b.addRunArtifact(tests);
+    };
+
+    const kitty_input_test_run_cmd = blk: {
+        const tests = b.addTest(.{
+            .name = "test-kitty_input",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/renderer/vaxis/kitty_input.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+            .filters = test_filters,
+        });
+        if (install_tests) b.installArtifact(tests);
+        break :blk b.addRunArtifact(tests);
+    };
+
     const syntax_validator_test_run_cmd = blk: {
         const tests = b.addTest(.{
             .name = "test-syntax_validator",
@@ -2014,6 +2045,8 @@ pub fn build_exe(
     test_step.dependOn(&chord_key_test_run_cmd.step);
     test_step.dependOn(&fetch_test_run_cmd.step);
     test_step.dependOn(&mouse_event_test_run_cmd.step);
+    test_step.dependOn(&smooth_scroll_test_run_cmd.step);
+    test_step.dependOn(&kitty_input_test_run_cmd.step);
     test_step.dependOn(&syntax_validator_test_run_cmd.step);
     test_step.dependOn(&richdoc_test_run_cmd.step);
     if (stdio_capture_test_run_cmd) |cmd| test_step.dependOn(&cmd.step);
