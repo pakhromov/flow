@@ -52,6 +52,8 @@ close_requested_ms: i64 = 0,
 hover_pos: ?Position = null,
 last_hover_pos: ?Position = null,
 mouse_pos: ?Position = null,
+/// the first row shown at the last motion of the mouse
+motion_display_top: ?usize = null,
 hover_mods: MouseEvent.Modifiers = .{},
 link_click_pending: ?Position = null,
 link_press: bool = false,
@@ -374,6 +376,8 @@ pub fn receive(self: *Self, from: tp.pid_ref, m: tp.message) error{Exit}!bool {
             const cell = coord.to_cell(self.scroll_layer.geometry(&self.plane));
             const hover = self.link_actions(mods).hover;
             if (self.panel_input.focused and self.vt.vt.mode.mouse == .any_event and !(hover and self.vt.vt.isAltScreen())) {
+                // the mouse did not move, the program is not told
+                if (tui.is_hover_refresh()) return true;
                 self.hover_mods = .{};
                 self.reset_hover_pos();
                 self.vt.vt.update(.{ .mouse = self.vt_mouse_event(coord, .none, mods, .motion) }) catch {};
@@ -385,7 +389,15 @@ pub fn receive(self: *Self, from: tp.pid_ref, m: tp.message) error{Exit}!bool {
             else
                 null;
             // a modifier change without mouse motion only arms hover
-            const moved = !std.meta.eql(pos, self.mouse_pos);
+            // the content moved under the mouse: the same cell is over other
+            // text, what was found under it is gone
+            const content_moved = if (self.motion_display_top) |before| before != self.display_top else false;
+            self.motion_display_top = self.display_top;
+            if (content_moved) {
+                self.last_hover_pos = null;
+                self.reset_file_link();
+            }
+            const moved = !std.meta.eql(pos, self.mouse_pos) or content_moved;
             self.mouse_pos = pos;
             self.hover_mods = mods;
             if (hover) {

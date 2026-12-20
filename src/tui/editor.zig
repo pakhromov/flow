@@ -237,6 +237,60 @@ pub const Diagnostic = struct {
 };
 
 pub const Editor = struct {
+    pub const DragFollow = struct {
+        button: MouseEvent.Button,
+        coord: MouseEvent.Coord,
+        /// where the text was when the drag was applied
+        position: ScrollPosition,
+        /// the widget the drag is from, the text or the gutter
+        ctx: *anyopaque,
+        /// apply the drag at `coord`, or with the mouse past the top or bottom of
+        /// the text, in row `edge_row` of the view, the row at that edge
+        apply: *const fn (ctx: *anyopaque, button: MouseEvent.Button, coord: MouseEvent.Coord, edge_row: ?c_int) void,
+    };
+
+    /// Scrolling while a selection is dragged past the top or bottom of the
+    /// text, each frame at a speed set only by how far past it the mouse is
+    pub const EdgeScroll = struct {
+        /// the time of the last step, from a clock that only goes forward
+        last_us: i64,
+        /// the part of a pixel moved but not shown yet
+        rest_px: f64 = 0,
+        /// the end of the selection last applied, in the text
+        applied: ?struct { row: usize, col: i64 } = null,
+        /// not at the start or end of the text yet
+        moving: bool = true,
+
+        /// rows per second with the mouse just past the edge, how many more for
+        /// each row further, and at most
+        const speed_base = 8.0;
+        const speed_per_row = 32.0;
+        const speed_max = 100.0;
+        /// time of one step at most, so that a stalled frame does not jump
+        const step_max_us = 50 * std.time.us_per_ms;
+    };
+
+    /// Where the text is, to the pixel: what the mouse is over changes when
+    /// any of it changes
+    pub const ScrollPosition = struct {
+        vertical: i64,
+        horizontal: i64,
+        /// the origin of the geometry mouse positions are relative to, which is
+        /// where the text was last drawn, by the terminal or the GUI
+        origin_x: i32,
+        origin_y: i32,
+    };
+
+    pub fn scroll_position(self: *const Self) ScrollPosition {
+        const geometry = self.content_geometry();
+        return .{
+            .vertical = self.scroll_anim.pos.to_px(self.scroll_cell_h()),
+            .horizontal = self.hscroll_anim.pos.to_px(self.scroll_cell_w()),
+            .origin_x = geometry.origin_x,
+            .origin_y = geometry.origin_y,
+        };
+    }
+
     const SelectMode = enum {
         char,
         word,
@@ -268,6 +322,18 @@ pub const Editor = struct {
     /// the number of cursors of the rectangular selection made by dragging the
     /// mouse, which the cursors are while there are still as many, 0 for none
     rectangle_cursels: usize = 0,
+    /// the last drag of a selection with the mouse, applied again when the
+    /// text moves under the mouse while it is held, as with the mouse wheel
+    drag_follow: ?DragFollow = null,
+
+    /// a drag applied again only changes the selection, scrolling for it
+    /// would move the text and make it apply again
+    drag_no_scroll: bool = false,
+    /// a drag was applied again before the frame showing the move was drawn,
+    /// and is checked again in the next frame, which rendering goes on for
+    drag_follow_pending: bool = false,
+    /// owns the vertical scrolling while a drag is past the top or bottom
+    edge_scroll: ?EdgeScroll = null,
     /// the cursors kept from before the rectangular selection being made, when
     /// it is added to them, with their meta in rectangle_base_arena
     rectangle_base: std.ArrayList(CurSel) = .empty,
@@ -1172,7 +1238,7 @@ pub const Editor = struct {
         const pos = self.scroll_anim.pos;
         const root = self.buf_root() catch null;
         defer self.smooth_root = root;
-        if (!self.scroll_anim.animating() and pos.offset > 0) {
+        if (!self.scroll_anim.animating() and self.edge_scroll == null and pos.offset > 0) {
             const nearest = @min(pos.cell + @intFromBool(pos.offset * 2 >= cell_h), self.max_view_row());
             if (root != self.smooth_root) {
                 // at once, the text moves anyway
@@ -1194,6 +1260,78 @@ pub const Editor = struct {
         const whole = @round(total);
         self.scroll_px_rest = total - whole;
         self.jump_to_px(self.scroll_anim.pos.to_px(self.scroll_cell_h()) + @as(i64, @intFromFloat(whole)));
+    }
+
+    /// How far the mouse is above (negative) or below (positive) the text, in
+    /// rows, measured from the edges of the text area, which do not move with
+    /// the text; 0 over the rows of the text, as beside them over the gutter
+    pub fn drag_outside_rows(self: *const Self, coord: MouseEvent.Coord) f64 {
+        const geom = self.plane.mouse_geometry();
+        const cell_h: f64 = @floatFromInt(@max(1, geom.cell_height));
+        const top: i64 = geom.origin_y;
+        const bottom = top + @as(i64, self.plane.dim_y()) * @max(1, geom.cell_height);
+        if (coord.y < top) return @as(f64, @floatFromInt(coord.y - top)) / cell_h;
+        if (coord.y >= bottom) return @as(f64, @floatFromInt(coord.y - bottom + 1)) / cell_h;
+        return 0;
+    }
+
+    /// One frame of scrolling for a drag `rows` past the top or bottom of the
+    /// text: by the time since the last frame, at the same speed both ways
+    pub fn edge_scroll_step(self: *Self, rows: f64) void {
+        const now_us = std.Io.Timestamp.now(root_mod.get_io(), .awake).toMicroseconds();
+        if (self.edge_scroll == null) {
+            // from here on the steps move the view: what it was gliding to is dropped
+            self.sync_scroll_anims();
+            self.scroll_anim.jump_to(self.scroll_anim.pos);
+            self.view.row = self.scroll_anim.pos.cell;
+            self.edge_scroll = .{ .last_us = now_us };
+        }
+        const edge = &self.edge_scroll.?;
+        const elapsed_us = std.math.clamp(now_us - edge.last_us, 0, EdgeScroll.step_max_us);
+        edge.last_us = now_us;
+        const speed = @min(EdgeScroll.speed_max, EdgeScroll.speed_base + EdgeScroll.speed_per_row * @abs(rows));
+        const cell_h = self.scroll_cell_h();
+        const delta = std.math.sign(rows) * speed * @as(f64, @floatFromInt(cell_h)) * @as(f64, @floatFromInt(elapsed_us)) / std.time.us_per_s;
+        edge.rest_px += delta;
+        const whole = @trunc(edge.rest_px);
+        edge.rest_px -= whole;
+        const max = ScrollAnimation.Pos.at(self.max_view_row()).to_px(cell_h);
+        const want = self.scroll_anim.pos.to_px(cell_h) + @as(i64, @intFromFloat(whole));
+        const px = std.math.clamp(want, 0, max);
+        // at the start or end of the text: nothing is kept for later
+        edge.moving = if (rows < 0) px > 0 else px < max;
+        if (!edge.moving) edge.rest_px = 0;
+        self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(px, cell_h));
+        self.view.row = self.scroll_anim.pos.cell;
+    }
+
+    /// The row of the view at its top or bottom edge, where it is now
+    fn drag_edge_row(self: *const Self, rows: f64) c_int {
+        if (rows < 0) return 0;
+        const cell_h: i64 = self.scroll_cell_h();
+        const view_h: i64 = if (cell_h > 1 and self.view_px[1] > 0) @intCast(self.view_px[1]) else @as(i64, @intCast(self.view.rows)) * cell_h;
+        return @intCast(@divFloor(@as(i64, self.scroll_anim.pos.offset) + @max(1, view_h) - 1, cell_h));
+    }
+
+    /// Apply the drag held past the top or bottom of the text, with the mouse
+    /// in the row at that edge, where the view is in this frame, when that
+    /// changes the end of the selection
+    pub fn edge_scroll_select(self: *Self, rows: f64) void {
+        const follow = self.drag_follow orelse return;
+        const edge = if (self.edge_scroll) |*edge| edge else return;
+        const row = self.drag_edge_row(rows);
+        // the columns do not move with the rows
+        const geom = self.content_geometry();
+        const col = (if (tui.is_cursor_beam()) follow.coord.to_cell_nearest_x(geom) else follow.coord.to_cell(geom)).col;
+        const text_row = self.view.row + @as(usize, @intCast(row));
+        // the view can be scrolled sideways meanwhile
+        const text_col = @as(i64, @intCast(self.view.col)) + col;
+        if (edge.applied) |applied| if (applied.row == text_row and applied.col == text_col) return;
+        edge.applied = .{ .row = text_row, .col = text_col };
+        self.drag_no_scroll = true;
+        defer self.drag_no_scroll = false;
+        follow.apply(follow.ctx, follow.button, follow.coord, row);
+        if (self.drag_follow) |*f| f.position = self.scroll_position();
     }
 
     pub fn scroll_to_fraction(self: *Self, fraction: f64) void {
@@ -4435,7 +4573,7 @@ pub const Editor = struct {
         primary.cursor = sel.end;
         primary.check_selection();
         self.collapse_cursors();
-        self.clamp_mouse(now);
+        if (!self.drag_no_scroll) self.clamp_mouse(now);
     }
 
     /// Select the rectangle from where the right button was pressed to the
@@ -4492,6 +4630,7 @@ pub const Editor = struct {
         self.merge_cursels() catch {};
         self.rectangle_cursels = self.cursels.items.len;
         self.selection_mode = .char;
+        if (self.drag_no_scroll) return;
         // scroll to the row of the mouse, which can be left out of the rectangle
         var dest: View = self.view;
         if (self.scroll_anim.animating()) dest.row = self.scroll_anim.dest().cell;
@@ -10513,6 +10652,10 @@ pub const EditorWidget = struct {
     hover_timer: ?tp.Cancellable = null,
     hover_x: c_int = -1,
     hover_y: c_int = -1,
+    /// where the text was for the mouse last, see tui.refresh_hover_content
+    hover_scroll_position: ?Editor.ScrollPosition = null,
+    /// where the text was at the last motion of the mouse
+    motion_scroll_position: ?Editor.ScrollPosition = null,
     hover_mouse_event: bool = false,
     hover_active: bool = false,
 
@@ -10605,7 +10748,76 @@ pub const EditorWidget = struct {
     }
 
     pub fn update(self: *Self) void {
+        // the view moves before the frame is drawn, the selection follows it
+        const outside = self.drag_outside();
+        if (outside) |rows| self.editor.edge_scroll_step(rows) else self.editor.edge_scroll = null;
         self.editor.update();
+        if (outside) |rows| self.editor.edge_scroll_select(rows) else self.follow_drag();
+        // the text moved under the mouse, here and in the gutter
+        const position = self.editor.scroll_position();
+        if (self.hover_scroll_position == null or !std.meta.eql(position, self.hover_scroll_position.?)) {
+            self.hover_scroll_position = position;
+            tui.refresh_hover_content();
+        }
+    }
+
+    /// How far past the top or bottom of the text the mouse is, while it holds
+    /// a drag of a selection there, from the text or the gutter
+    fn drag_outside(self: *Self) ?f64 {
+        const follow = self.editor.drag_follow orelse return null;
+        const source, const button = tui.get_drag_source();
+        const same_source = if (source) |s| s.ptr == follow.ctx else false;
+        // edited while dragging, the rectangle is finished; with the terminal
+        // left while holding the button, its release can be missed
+        const ended = follow.button == .right and self.editor.rectangle_anchor == null;
+        if (!same_source or button != follow.button or ended or !tui.terminal_has_focus()) {
+            self.editor.drag_follow = null;
+            self.editor.drag_follow_pending = false;
+            return null;
+        }
+        const rows = self.editor.drag_outside_rows(follow.coord);
+        if (rows == 0) return null;
+        self.editor.drag_follow_pending = false;
+        return rows;
+    }
+
+    /// Apply the last drag of a selection again when the text moved under the
+    /// mouse, as when it is scrolled with the mouse wheel while dragging. Only
+    /// with the mouse over the text, where the drag does not scroll by itself.
+    fn follow_drag(self: *Self) void {
+        const follow = self.editor.drag_follow orelse {
+            self.editor.drag_follow_pending = false;
+            return;
+        };
+        // also when it moved by part of a cell, and once the frame showing the
+        // move is drawn, which mouse positions are relative to
+        if (std.meta.eql(self.editor.scroll_position(), follow.position)) {
+            self.editor.drag_follow_pending = false;
+            return;
+        }
+        self.editor.drag_no_scroll = true;
+        defer self.editor.drag_no_scroll = false;
+        follow.apply(follow.ctx, follow.button, follow.coord, null);
+        // mouse positions are relative to the last frame drawn: once the move is
+        // drawn, the drag is applied again where it is shown
+        self.editor.drag_follow_pending = true;
+    }
+
+    fn apply_drag(ctx: *anyopaque, button: MouseEvent.Button, coord: MouseEvent.Coord, edge_row: ?c_int) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        const row = edge_row orelse {
+            self.mouse_drag_event(.drag, button, coord) catch {};
+            return;
+        };
+        _, const col = self.mouse_pos_abs(coord);
+        switch (button) {
+            .left => if (tui.get_mouse_commands().drag) |name|
+                run_mouse_command(name, row, col, .{}) catch {}
+            else
+                self.editor.primary_drag(row, col, root_mod.get_now()),
+            .right => self.editor.rectangle_drag(row, col, root_mod.get_now()),
+            else => {},
+        }
     }
 
     pub fn walk(self: *Self, ctx: *anyopaque, f: Widget.WalkFn) bool {
@@ -10617,7 +10829,8 @@ pub const EditorWidget = struct {
         self.request_terminal_smooth_scroll_region();
         const more = self.editor.render(theme, self.focused and tui.is_mainview_focused(), root_mod.get_now());
         if (self.scrollbar) |sb| self.editor.update_scrollbar(sb);
-        return more;
+        const edge_moving = if (self.editor.edge_scroll) |edge| edge.moving else false;
+        return more or self.editor.drag_follow_pending or edge_moving;
     }
 
     pub fn receive(self: *Self, _: tp.pid_ref, m: tp.message) error{Exit}!bool {
@@ -10641,7 +10854,12 @@ pub const EditorWidget = struct {
             const cell = coord.to_cell(self.editor.content_geometry());
             const hover_y, const hover_x = .{ cell.row, cell.col };
             const hover_active = tui.mouse_actions(mods).hover;
-            const moved = hover_y != self.hover_y or hover_x != self.hover_x;
+            // the text moved under the mouse since the last motion, the same
+            // cell is over other text; other content that moved is no move
+            const position = self.editor.scroll_position();
+            const text_moved = if (self.motion_scroll_position) |before| !std.meta.eql(before, position) else true;
+            self.motion_scroll_position = position;
+            const moved = hover_y != self.hover_y or hover_x != self.hover_x or text_moved;
             if (moved or hover_active != self.hover_active) {
                 self.hover_y, self.hover_x = .{ hover_y, hover_x };
                 if (hover_active != self.hover_active) {
@@ -10780,6 +10998,10 @@ pub const EditorWidget = struct {
     const Result = command.Result;
 
     fn mouse_click_event(self: *Self, mouse_type: MouseEvent.Type, btn: MouseEvent.Button, coord: MouseEvent.Coord, mods: MouseEvent.Modifiers) Result {
+        if (mouse_type == .release) {
+            self.editor.drag_follow = null;
+            self.editor.edge_scroll = null;
+        }
         if (mouse_type == .release and btn == .right) {
             defer self.right_click = .none;
             if (self.right_click == .pressed) try self.open_context_menu(coord);
@@ -10809,6 +11031,20 @@ pub const EditorWidget = struct {
 
     fn mouse_drag_event(self: *Self, mouse_type: MouseEvent.Type, btn: MouseEvent.Button, coord: MouseEvent.Coord) Result {
         if (mouse_type != .drag) return;
+        // past the top or bottom of the text the view scrolls by itself each
+        // frame, and the selection follows it: the mouse is only remembered
+        if ((btn == .left or btn == .right) and self.editor.drag_outside_rows(coord) != 0) {
+            if (btn == .right) {
+                if (self.editor.rectangle_anchor == null) return;
+                self.right_click = .dragged;
+            }
+            self.editor.drag_follow = .{ .button = btn, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
+            tui.need_render(@src());
+            return;
+        }
+        defer if (btn == .left or (btn == .right and self.right_click == .dragged)) {
+            self.editor.drag_follow = .{ .button = btn, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
+        };
         return switch (btn) {
             .left => self.mouse_drag_button1(coord),
             .middle => mouse_drag_button2(self, coord),

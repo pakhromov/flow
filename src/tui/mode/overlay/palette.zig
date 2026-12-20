@@ -462,6 +462,9 @@ pub fn Create(options: type) type {
             if (self.scroller.take_owner_top()) |top| if (top != self.view_pos) {
                 self.view_pos = top;
                 self.fill_rows() catch {};
+                // the rows were made again under the mouse: the one under it is
+                // hovered before this frame is drawn, the shape of the mouse stays
+                tui.refresh_hover(@src());
             };
             if (self.scroller.render()) tui.need_render(@src());
             self.list_box.set_scroll(self.scroller.pos(), self.scroller.draw_rows(), self.scroller.view_px());

@@ -153,18 +153,34 @@ pub fn receive(self: *Self, from: tp.pid_ref, m: tp.message) error{Exit}!bool {
     }
     if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.left, tp.extract(&coord), tp.any }))
         return self.primary_click(coord);
+    if (try m.match(.{ MouseEvent.Type.release, tp.any, tp.any, tp.any })) {
+        self.editor.drag_follow = null;
+        self.editor.edge_scroll = null;
+    }
     if (try m.match(.{ MouseEvent.Type.release, MouseEvent.Button.left, tp.extract(&coord), tp.any }))
         return self.primary_release(coord);
     if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.middle, tp.more }))
         return self.middle_click();
     if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.right, tp.extract(&coord), tp.extract(&mods) }))
         return self.secondary_press(coord, mods);
-    if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.right, tp.extract(&coord), tp.any }))
+    if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.right, tp.extract(&coord), tp.any })) {
+        if (self.editor.drag_outside_rows(coord) != 0) {
+            if (self.editor.rectangle_anchor == null) return true;
+            self.right_dragged = true;
+            return self.drag_outside(.right, coord);
+        }
+        defer if (self.right_dragged) {
+            self.editor.drag_follow = .{ .button = .right, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
+        };
         return self.secondary_drag(coord);
+    }
     if (try m.match(.{ MouseEvent.Type.release, MouseEvent.Button.right, tp.extract(&coord), tp.any }))
         return self.secondary_release(coord);
-    if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.extract(&coord), tp.any }))
+    if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.extract(&coord), tp.any })) {
+        if (self.editor.drag_outside_rows(coord) != 0) return self.drag_outside(.left, coord);
+        defer self.editor.drag_follow = .{ .button = .left, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
         return self.primary_drag(coord);
+    }
     if (try m.match(.{ "scroll", tp.more }))
         return if (self.get_editor_widget()) |w| w.send(from, m) else false;
     if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.wheel_up, tp.any, tp.extract(&mods) }))
@@ -725,6 +741,38 @@ fn secondary_drag(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
         coord.to_cell(self.editor.content_geometry());
     self.editor.rectangle_drag(cell.row, cell.col, root.get_now());
     return true;
+}
+
+/// Past the top or bottom of the text, the editor scrolls by itself each frame
+/// and applies the drag where the view is then: the mouse is only remembered
+fn drag_outside(self: *Self, button: MouseEvent.Button, coord: MouseEvent.Coord) error{Exit}!bool {
+    self.focus_editor();
+    self.editor.drag_follow = .{ .button = button, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
+    tui.need_render(@src());
+    return true;
+}
+
+/// Apply the last drag from the gutter again, for the editor, when the text
+/// moved under the mouse or with the mouse in the row `edge_row` of the view
+fn apply_drag(ctx: *anyopaque, button: MouseEvent.Button, coord: MouseEvent.Coord, edge_row: ?c_int) void {
+    const self: *Self = @ptrCast(@alignCast(ctx));
+    defer self.editor.drag_follow = .{ .button = button, .coord = coord, .position = self.editor.scroll_position(), .ctx = self, .apply = apply_drag };
+    const row = edge_row orelse {
+        _ = switch (button) {
+            .left => self.primary_drag(coord),
+            else => self.secondary_drag(coord),
+        } catch {};
+        return;
+    };
+    switch (button) {
+        // whole lines, as primary_drag
+        .left => command.executeName("drag_to", command.fmt(.{ row + 1, 0 })) catch {},
+        else => {
+            const geom = self.editor.content_geometry();
+            const col = (if (tui.is_cursor_beam()) coord.to_cell_nearest_x(geom) else coord.to_cell(geom)).col;
+            self.editor.rectangle_drag(row, col, root.get_now());
+        },
+    }
 }
 
 fn secondary_release(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {

@@ -26,6 +26,8 @@ scrollbar: ?*scrollbar_v = null,
 overlay: ?Overlay = null,
 overlay_top_px: u16 = 0,
 overlay_right_px: u16 = 0,
+/// the position last rendered, the content under the mouse moves with it
+rendered_pos: ?MouseEvent.Cell = null,
 synced_top: ?usize = null,
 
 pub const Axis = struct {
@@ -475,6 +477,9 @@ pub fn update(self: *Self) void {
 }
 
 pub fn render(self: *Self) bool {
+    const now = self.pos();
+    if (self.rendered_pos) |before| if (!std.meta.eql(before, now)) tui.refresh_hover_content();
+    self.rendered_pos = now;
     if (self.scrollbar) |scrollbar| {
         const y = &self.y;
         if (y.cell_px > 1 and y.view_px > 0)

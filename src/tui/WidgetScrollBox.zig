@@ -405,7 +405,10 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
         }
     }
 
+    const scroll_before = self.scroll_px;
     const animating = self.update_scroll();
+    // the content moved under the mouse, which does not move: what it is over changed
+    if (self.scroll_px != scroll_before) tui.refresh_hover(@src());
 
     const ox, const oy = self.origin_px();
     if (ox != self.layer.origin_px_x or oy != self.layer.origin_px_y) self.layout_inner();

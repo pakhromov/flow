@@ -226,6 +226,15 @@ fn cancel_hover_timer(self: *Self) void {
 fn on_hover(self: *Self, target: ItemRef) void {
     if (self.hover_target) |current| if (std.meta.eql(current, target)) return;
     self.hover_target = target;
+    // the selection follows the mouse at once, so that only one item is
+    // highlighted, the delay is for opening submenus
+    if (target.level_idx < self.levels.items.len) {
+        const level = self.levels.items[target.level_idx];
+        if (target.pos < level.items.items.len and level.items.items[target.pos].* != .separator) {
+            level.list_box.selected = target.pos;
+            tui.need_render(@src());
+        }
+    }
     self.cancel_hover_timer();
     self.hover_timer = tp.timeout.init_ms(hover_delay_ms, tp.message.fmt(.{
         "cmd", "menu_hover_item", .{ target.level_idx, target.pos },

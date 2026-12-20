@@ -106,6 +106,12 @@ keyboard_focus_outer: ?Widget = null,
 mini_mode_: ?MiniMode = null,
 hover_focus: ?Widget = null,
 terminal_focus: bool = true,
+/// the modifiers of the last mouse event, for repeating its motion
+last_mouse_mods: MouseEvent.Modifiers = .{},
+/// a repeat of the last mouse motion is on its way, see refresh_hover_content
+hover_content_pending: bool = false,
+/// the motion being handled is that repeat, the mouse did not move
+hover_refresh: bool = false,
 last_hover: ?MouseEvent.Coord = null,
 commands: Commands = undefined,
 logger: log.Logger,
@@ -888,6 +894,12 @@ fn receive_safe(self: *Self, from: tp.pid_ref, m: tp.message) !void {
     if (try m.match(.{"mouse_leave"}))
         return;
 
+    if (try m.match(.{"refresh_hover_content"})) {
+        self.hover_content_pending = false;
+        self.resend_hover_motion();
+        return;
+    }
+
     if (try m.match(.{ "K", tp.more }))
         return;
 
@@ -1272,9 +1284,13 @@ fn dispatch_mouse(ctx: *anyopaque, coord: MouseEvent.Coord, cbor_msg: []const u8
     const self: *Self = @ptrCast(@alignCast(ctx));
     const m: tp.message = .{ .buf = cbor_msg };
     var scroll: MouseEvent.Scroll.Input = undefined;
-    if (m.match(.{ "scroll_input", tp.extract(&scroll) }) catch false)
+    if (m.match(.{ "scroll_input", tp.extract(&scroll) }) catch false) {
+        self.last_mouse_mods = scroll.mods;
         return self.dispatch_scroll(scroll);
+    }
     self.update_mouse_idle_timer();
+    var mods: MouseEvent.Modifiers = .{};
+    if (m.match(.{ tp.any, tp.any, tp.any, tp.extract(&mods) }) catch false) self.last_mouse_mods = mods;
     const from = tp.self_pid();
     if (!(m.match(.{ MouseEvent.Type.motion, tp.more }) catch false))
         self.unrendered_input_events_count += 1;
@@ -1801,6 +1817,38 @@ pub fn refresh_hover(src: std.builtin.SourceLocation) void {
         _ = self.update_hover(coord) catch {}
     else
         self.clear_hover_focus(src) catch {};
+}
+
+/// The content under the mouse moved, as when scrolled, while the mouse did
+/// not: the widget under it gets the last motion of the mouse again, to check
+/// what it is over now, such as a link or a mark, and the shape of the mouse
+/// with it. After the frame being drawn, not while widgets draw.
+pub fn refresh_hover_content() void {
+    const self = current();
+    if (self.hover_content_pending) return;
+    self.hover_content_pending = true;
+    tp.self_pid().send(.{"refresh_hover_content"}) catch {
+        self.hover_content_pending = false;
+    };
+}
+
+fn resend_hover_motion(self: *Self) void {
+    // a held button moves things itself, its motion is a drag
+    if (self.drag_press != null or self.drag_source != null or self.hover_capture != null) return;
+    const coord = self.last_hover orelse return;
+    const w = (self.update_hover(coord) catch return) orelse return;
+    var buf: [128]u8 = undefined;
+    const msg = tp.message.fmtbuf(&buf, .{ MouseEvent.Type.motion, MouseEvent.Button.none, coord, self.last_mouse_mods }) catch return;
+    self.hover_refresh = true;
+    defer self.hover_refresh = false;
+    _ = w.send(tp.self_pid(), msg) catch {};
+}
+
+/// The motion being handled only repeats the last one, for content that moved
+/// under the mouse: what is under it changed even at the same cell, and it is
+/// no input for others, such as the program in a terminal
+pub fn is_hover_refresh() bool {
+    return current().hover_refresh;
 }
 
 pub fn reset_hover(src: std.builtin.SourceLocation) void {
