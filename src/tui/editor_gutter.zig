@@ -70,6 +70,10 @@ editor: *ed.Editor,
 scroll_layer: ScrollLayer = undefined,
 editor_widget: ?Widget = null,
 indicator_hover: bool = false,
+/// the cell the right button was pressed in, dragging from it selects a
+/// rectangle, releasing it without dragging opens the menu
+right_press: ?MouseEvent.Cell = null,
+right_dragged: bool = false,
 change_hover: ?Diff = null,
 differ: diff.AsyncDiffer,
 inline_vcs_diff: InlineVcsDiff,
@@ -153,8 +157,12 @@ pub fn receive(self: *Self, from: tp.pid_ref, m: tp.message) error{Exit}!bool {
         return self.primary_release(coord);
     if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.middle, tp.more }))
         return self.middle_click();
-    if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.right, tp.extract(&coord), tp.any }))
-        return self.secondary_click(coord);
+    if (try m.match(.{ MouseEvent.Type.press, MouseEvent.Button.right, tp.extract(&coord), tp.extract(&mods) }))
+        return self.secondary_press(coord, mods);
+    if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.right, tp.extract(&coord), tp.any }))
+        return self.secondary_drag(coord);
+    if (try m.match(.{ MouseEvent.Type.release, MouseEvent.Button.right, tp.extract(&coord), tp.any }))
+        return self.secondary_release(coord);
     if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.extract(&coord), tp.any }))
         return self.primary_drag(coord);
     if (try m.match(.{ "scroll", tp.more }))
@@ -688,6 +696,41 @@ fn primary_release(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
     self.set_hover(false, null);
     try command.executeName("show_vcs_status", command.fmt(.{ file_path, change.line + 1 }));
     return true;
+}
+
+/// A rectangular selection starts at the beginning of the line pressed on,
+/// as when the right button is pressed in the text
+fn secondary_press(self: *Self, coord: MouseEvent.Coord, mods: MouseEvent.Modifiers) error{Exit}!bool {
+    self.focus_editor();
+    self.right_press = coord.to_cell(.{ .cell_width = self.plane.cell_x(), .cell_height = self.plane.cell_y() });
+    self.right_dragged = false;
+    const row = self.editor_row(coord);
+    self.editor.rectangle_anchor = if (row >= 0) .{ .row = self.view_top + @as(usize, @intCast(row)), .col = 0 } else null;
+    self.editor.keep_rectangle_base(tui.mouse_actions(mods).alt_click) catch {};
+    return true;
+}
+
+fn secondary_drag(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
+    if (self.editor.rectangle_anchor == null) return true;
+    // a click that moves within its cell still opens the menu
+    if (!self.right_dragged) {
+        const press = self.right_press orelse return true;
+        const cell = coord.to_cell(.{ .cell_width = self.plane.cell_x(), .cell_height = self.plane.cell_y() });
+        if (cell.row == press.row and cell.col == press.col) return true;
+        self.right_dragged = true;
+    }
+    const cell = if (tui.is_cursor_beam())
+        coord.to_cell_nearest_x(self.editor.content_geometry())
+    else
+        coord.to_cell(self.editor.content_geometry());
+    self.editor.rectangle_drag(cell.row, cell.col, root.get_now());
+    return true;
+}
+
+fn secondary_release(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
+    defer self.right_press = null;
+    if (self.right_dragged) return true;
+    return self.secondary_click(coord);
 }
 
 fn secondary_click(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
