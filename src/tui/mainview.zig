@@ -4652,6 +4652,54 @@ fn create_home(self: *Self) !void {
     self.unblock_startup_render();
 }
 
+pub const SplitDrop = struct {
+    view: usize,
+    /// into a new split left or right of the split, or into the split
+    side: enum { left, right, center },
+    /// the area that the dropped item will take, for showing it
+    box: Widget.Box,
+};
+
+/// The split in the screen column x and its area, the nearest split for a
+/// column beside the splits
+pub fn split_at_column(self: *Self, x: i32) ?struct { usize, Widget.Box } {
+    const col: usize = @intCast(@max(0, x));
+    var nearest: ?struct { usize, Widget.Box } = null;
+    for (self.views.widgets.items, 0..) |*view, n| {
+        const area = Widget.Box.from(view.widget.plane.*);
+        if (col >= area.x and col < area.x + area.w) return .{ n, area };
+        if (nearest == null or col >= area.x + area.w) nearest = .{ n, area };
+    }
+    return nearest;
+}
+
+/// Add a split with the home screen at position n, before the split there,
+/// and focus it
+pub fn insert_home_split(self: *Self, n: usize) !void {
+    const at = @min(n, self.views.widgets.items.len);
+    tui.reset_drag_context();
+    const widget = try home.create(self.allocator, Widget.to(self));
+    if (self.views.get_at(self.active_view)) |view| view.unfocus();
+    try self.views.insert(at, widget);
+    if (at < self.view_layer_ids.items.len)
+        try self.view_layer_ids.insert(self.allocator, at, .{
+            .box = Layer.next_id(),
+            .trailing = Layer.next_id(),
+            .text = Layer.next_id(),
+            .gutter = Layer.next_id(),
+        });
+    // the splits after it moved by one
+    const buffers = try self.buffer_manager.list_unordered(self.allocator);
+    defer self.allocator.free(buffers);
+    for (buffers) |buffer| if (buffer.get_last_view()) |buffer_view|
+        if (buffer_view >= at)
+            buffer.set_last_view(buffer_view + 1);
+    self.active_view = at;
+    if (self.views.get_at(self.active_view)) |view| view.focus();
+    _ = try self.widgets_widget.msg(.{"splits_updated"});
+    tui.resize();
+}
+
 pub fn create_home_split(self: *Self) !void {
     tui.reset_drag_context();
     try self.add_and_activate_view(try home.create(self.allocator, Widget.to(self)));

@@ -173,6 +173,21 @@ pub const TabBar = struct {
     active_focused_buffer_ref: ?Buffer.Ref = null,
     minimum_tabs_shown: usize,
     place_next: Placement = .atend,
+    /// the tab being dragged, which is dropped where editor_drop is on release
+    dragging_ref: ?Buffer.Ref = null,
+    /// the shown buffer of the tab being dragged that moved to another split:
+    /// it is shown there when the drag ends, as opening it there while dragging
+    /// would end the drag
+    drag_moved_shown: ?Buffer.Ref = null,
+    /// where in the splits the tab being dragged would be dropped
+    editor_drop: ?@import("../mainview.zig").SplitDrop = null,
+    /// what scrolling the tab bar of the split scroll_rest_view by pixels left
+    /// of a whole cell
+    scroll_rest_px: f32 = 0,
+    scroll_rest_view: usize = 0,
+    /// the color the drop indicator is painted in, to paint it again only
+    /// when it changes
+    drop_indicator_color: ?Widget.Theme.Color = null,
 
     tab_style: Style,
     tab_style_bufs: ?*std.heap.ArenaAllocator,
@@ -293,16 +308,38 @@ pub const TabBar = struct {
     }
 
     pub fn update(self: *Self) void {
-        const drag_source, const drag_btn = tui.get_drag_source();
+        self.end_interrupted_drag();
+        const drag_source, _ = tui.get_drag_source();
         const tab_update = self.update_tabs(drag_source) catch true;
         self.splits_list_widget.resize(Widget.Box.from(self.plane));
         self.splits_list_widget.update();
         self.scroll_active_into_view();
         if (!tab_update) return;
-        for (self.splits_list.widgets.items) |*split_widgetstate| if (split_of(split_widgetstate.widget)) |split|
-            for (split.widgets.items) |*widgetstate| if (widgetstate.widget.dynamic_cast(Tab.ButtonType)) |btn| if (btn.drag_pos) |_|
-                tui.update_drag_source(widgetstate.widget, drag_btn);
         tui.refresh_hover(@src());
+    }
+
+    /// A drag of a tab goes on only while the tab is the drag source: a drag
+    /// that ended without its release reaching the tab bar, or whose drag
+    /// context was reset, as by navigating, is finished here
+    fn end_interrupted_drag(self: *Self) void {
+        const drag_source, _ = tui.get_drag_source();
+        var dragging = false;
+        for (self.tabs) |*tab| if (tab.widget.dynamic_cast(Tab.ButtonType)) |btn| if (btn.drag_pos) |_| {
+            if (drag_source) |source| if (source.ptr == tab.widget.ptr) {
+                dragging = true;
+                continue;
+            };
+            btn.drag_pos = null;
+            btn.drag_pos_offset = null;
+            btn.drag_anchor = null;
+            btn.drag_anchor_offset = null;
+            btn.left_press = null;
+            tui.need_render(@src());
+        };
+        if (dragging or self.dragging_ref == null) return;
+        self.dragging_ref = null;
+        self.editor_drop = null;
+        self.show_drag_moved();
     }
 
     fn drag_scroll(self: *Self, coord: MouseEvent.Coord) void {
@@ -318,6 +355,9 @@ pub const TabBar = struct {
         const mv = tui.mainview() orelse return;
         const buffer_manager = tui.get_buffer_manager() orelse return;
         for (self.tabs) |*tab| {
+            // a dragged tab is shown in its split until it is dropped, its tab
+            // bar would follow both it and the tab shown there, undoing scrolls
+            if (self.dragging_ref == tab.buffer_ref) continue;
             const buffer = buffer_manager.buffer_from_ref(tab.buffer_ref) orelse continue;
             if (mv.get_editor_for_buffer(buffer) == null) continue;
             const scroll = self.scroll_at(tab.view orelse 0) orelse continue;
@@ -326,6 +366,7 @@ pub const TabBar = struct {
     }
 
     pub fn render(self: *Self, theme: *const Widget.Theme) bool {
+        self.render_drop_indicator(theme);
         self.plane.set_base_style(theme.editor);
         self.plane.erase();
         self.plane.home();
@@ -420,15 +461,31 @@ pub const TabBar = struct {
         var coord: MouseEvent.Coord = undefined;
         if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.middle, tp.extract(&coord), tp.any }))
             return self.drag_scroll(coord);
-        if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.more })) {
+        if (try m.match(.{ MouseEvent.Type.release, MouseEvent.Button.left, tp.more })) {
+            const dragged = self.dragging_ref;
+            const drop = self.editor_drop;
+            self.dragging_ref = null;
+            self.editor_drop = null;
+            if (drop) |d| if (dragged) |buffer_ref| self.drop_tab_on_split(buffer_ref, d);
+            self.show_drag_moved();
+            return;
+        }
+        if (try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.extract(&coord), tp.any })) {
             const dragging = for (self.tabs, 0..) |*tab, idx| {
                 if (tab.widget.dynamic_cast(Tab.ButtonType)) |btn|
                     if (btn.drag_pos) |_| break idx;
             } else return;
+            self.dragging_ref = self.tabs[dragging].buffer_ref;
+            // below the tab bar: into the splits, wherever it is
+            const cell = coord.to_cell(.{ .cell_width = self.plane.cell_x(), .cell_height = self.plane.cell_y() });
+            const bar_y, _ = self.plane.global_yx();
+            if (cell.row >= bar_y + @as(i32, @intCast(self.plane.dim_y())))
+                return self.set_editor_drop(self.split_drop_at(dragging, cell.col));
             const hover_ = for (self.tabs, 0..) |*tab, idx| {
                 if (tab.widget.dynamic_cast(Tab.ButtonType)) |btn|
                     if (btn.hover) break idx;
             } else return self.handle_event_drop_target(dragging);
+            self.set_editor_drop(null);
             if (dragging != hover_) {
                 self.move_tab_to(hover_, dragging);
                 if (self.tabs[dragging].widget.dynamic_cast(Tab.ButtonType)) |btn| btn.hover = false;
@@ -447,10 +504,161 @@ pub const TabBar = struct {
                             hover_view = idx;
                     };
             };
+        self.set_editor_drop(null);
         if (hover_view) |view| {
             self.move_tab_to_view(view, dragging);
             self.update();
         }
+    }
+
+    /// Where the tab being dragged would be dropped below the tab bar, in the
+    /// screen column x: near the edges of another split into a new split
+    /// beside it, otherwise into it, and into a new split on either side of
+    /// its own split, which needs another tab to stay there
+    fn split_drop_at(self: *const Self, dragging: usize, x: i32) ?@import("../mainview.zig").SplitDrop {
+        const mv = tui.mainview() orelse return null;
+        const view, const area = mv.split_at_column(x) orelse return null;
+        const src_view = self.tabs[dragging].view orelse return null;
+        const col: usize = @intCast(@max(0, x));
+        const half = @max(1, area.w / 2);
+        const side: @FieldType(@import("../mainview.zig").SplitDrop, "side") = if (view == src_view) blk: {
+            var tabs_in_view: usize = 0;
+            for (self.tabs) |*tab| if (tab.view == src_view) {
+                tabs_in_view += 1;
+            };
+            if (tabs_in_view < 2) return null;
+            break :blk if (col < area.x + half) .left else .right;
+        } else blk: {
+            const edge = @max(1, area.w / 4);
+            break :blk if (col < area.x + edge) .left else if (col >= area.x + area.w - edge) .right else .center;
+        };
+        var box = area;
+        switch (side) {
+            .left => box.w = half,
+            .right => {
+                box.w = half;
+                box.x = area.x + area.w - half;
+            },
+            .center => {},
+        }
+        return .{ .view = view, .side = side, .box = box };
+    }
+
+    fn set_editor_drop(self: *Self, drop: ?@import("../mainview.zig").SplitDrop) void {
+        if (std.meta.eql(drop, self.editor_drop)) return;
+        self.editor_drop = drop;
+        tui.need_render(@src());
+    }
+
+    /// Move the tab of buffer_ref into the split of drop, or into a new split
+    /// beside it, and show it there
+    fn drop_tab_on_split(self: *Self, buffer_ref: Buffer.Ref, drop: @import("../mainview.zig").SplitDrop) void {
+        const mv = tui.mainview() orelse return;
+        const view = switch (drop.side) {
+            .center => drop.view,
+            .left, .right => blk: {
+                const at = if (drop.side == .left) drop.view else drop.view + 1;
+                mv.insert_home_split(at) catch return;
+                // the tabs of the splits after the new one moved with them
+                for (self.tabs) |*tab| if (tab.view) |tab_view| if (tab_view >= at) {
+                    tab.view = tab_view + 1;
+                };
+                break :blk at;
+            },
+        };
+        const idx = for (self.tabs, 0..) |*tab, idx| {
+            if (tab.buffer_ref == buffer_ref) break idx;
+        } else return;
+        // the drop shows the buffer, the show deferred while dragging is not needed
+        if (self.drag_moved_shown == buffer_ref) self.drag_moved_shown = null;
+        // moving a buffer that is shown into another split shows it there
+        const buffer_manager = tui.get_buffer_manager() orelse return;
+        const shown = if (buffer_manager.buffer_from_ref(buffer_ref)) |buf| mv.get_editor_for_buffer(buf) != null else false;
+        const moved_shown = shown and self.tabs[idx].view != view;
+        self.move_tab_to_view(view, idx);
+        if (!moved_shown) self.show_in_its_split(buffer_ref);
+        self.update();
+    }
+
+    fn render_drop_indicator(self: *Self, theme: *const Widget.Theme) void {
+        const drop = self.editor_drop orelse return;
+        // the drag ended without a release here
+        const dragging = for (self.tabs) |*tab| {
+            if (tab.widget.dynamic_cast(Tab.ButtonType)) |btn|
+                if (btn.drag_pos) |_| break true;
+        } else false;
+        if (!dragging) {
+            self.editor_drop = null;
+            return;
+        }
+        const indicator = tui.drop_indicator_layer(drop.box) orelse return;
+        const color = theme.editor_selection.bg;
+        if (!indicator.fresh and std.meta.eql(color, self.drop_indicator_color)) return;
+        self.drop_indicator_color = color;
+        var plane = indicator.plane;
+        plane.set_base_style(.{ .bg = color });
+        plane.erase();
+        plane.home();
+        plane.set_style(.{ .bg = color });
+        _ = plane.fill(" ");
+    }
+
+    /// the split whose tab bar is at the mouse position coord
+    fn view_at(self: *const Self, coord: MouseEvent.Coord) ?usize {
+        for (self.splits_list.widgets.items, 0..) |*w, view|
+            if (w.widget.dynamic_cast(WidgetScrollBox)) |scroll|
+                if (scroll.region().contains(coord.x, coord.y)) return view;
+        return null;
+    }
+
+    /// the columns the tab bar scrolls by for a click of the mouse wheel
+    const tab_scroll_step_cells = 15;
+
+    /// Scroll the tab bar of a split sideways with the mouse wheel or the
+    /// touchpad, as text scrolls sideways
+    fn scroll_tabs(self: *Self, widget_view: usize, m: tp.message) error{Exit}!bool {
+        var event: MouseEvent.Scroll = undefined;
+        var btn: MouseEvent.Button = .none;
+        var mods: MouseEvent.Modifiers = .{};
+        var coord: MouseEvent.Coord = undefined;
+        // the tab bar under the mouse, which is not the one of the widget for a
+        // tab being dragged over another split
+        const has_coord = try m.match(.{ "scroll", tp.extract(&event) }) and blk: {
+            coord = event.coord;
+            break :blk true;
+        } or try m.match(.{ MouseEvent.Type.press, tp.any, tp.extract(&coord), tp.any });
+        const view = if (has_coord) self.view_at(coord) orelse widget_view else widget_view;
+        const scroll = self.scroll_at(view) orelse return false;
+        const cell_w: f32 = @floatFromInt(@max(1, self.plane.cell_x()));
+        const step_px = cell_w * tab_scroll_step_cells;
+        const px: f32 = if (try m.match(.{ "scroll", tp.extract(&event) })) blk: {
+            const fast: f32 = if (tui.mouse_actions(event.mods).fast_scroll) 5 else 1;
+            break :blk switch (event.source) {
+                .finger, .continuous => @floatFromInt(event.amount.delta.x + event.amount.delta.y),
+                .wheel, .unknown => @as(f32, @floatFromInt(event.amount.step.x + event.amount.step.y)) * step_px * fast,
+            };
+        } else if (try m.match(.{ MouseEvent.Type.press, tp.extract(&btn), tp.any, tp.extract(&mods) })) blk: {
+            const fast: f32 = if (tui.mouse_actions(mods).fast_scroll) 5 else 1;
+            break :blk switch (btn) {
+                .wheel_down, .wheel_left => step_px * fast,
+                .wheel_up, .wheel_right => -step_px * fast,
+                else => return false,
+            };
+        } else return false;
+        // whole cells, the rest is kept for the next scroll of the same split
+        if (view != self.scroll_rest_view) {
+            self.scroll_rest_view = view;
+            self.scroll_rest_px = 0;
+        }
+        const total = px + self.scroll_rest_px;
+        const whole = @trunc(total / cell_w) * cell_w;
+        self.scroll_rest_px = total - whole;
+        // from where it is going, quick wheel clicks add up
+        if (whole != 0) {
+            scroll.user_scrolled = true;
+            scroll.scroll_to_px(scroll.scroll_dest_px + @as(i32, @intFromFloat(whole)));
+        }
+        return true;
     }
 
     pub fn handle_resize(self: *Self, pos: Widget.Box) void {
@@ -489,10 +697,14 @@ pub const TabBar = struct {
         const mv = tui.mainview() orelse @panic("tabs no main view");
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
 
+        // the widgets of the splits are made again, except for the tabs: a tab
+        // being dragged stays the drag source, otherwise the next drag event
+        // would make whatever is where the drag started the drag source
         if (drag_source_) |drag_source|
             for (self.splits_list.widgets.items) |*split_widget| if (split_of(split_widget.widget)) |split| {
                 for (split.widgets.items) |widget|
-                    if (widget.widget.ptr == drag_source.ptr) tui.reset_drag_context();
+                    if (widget.widget.ptr == drag_source.ptr and widget.widget.dynamic_cast(Tab.ButtonType) == null)
+                        tui.reset_drag_context();
             };
         const views = mv.get_view_count();
 
@@ -601,7 +813,7 @@ pub const TabBar = struct {
     }
 
     fn make_spacer(self: *@This(), parent: Plane, view: usize) !Widget {
-        return spacer.create(self.allocator, parent, &self.tab_style, view, null);
+        return spacer.create(self.allocator, parent, &self.tab_style, view, null, self);
     }
 
     fn make_drop_target(self: *@This(), parent: Plane, view: usize) !Widget {
@@ -715,10 +927,46 @@ pub const TabBar = struct {
         if (this_view > 0) self.move_tab_to_view(this_view - 1, this_idx_ orelse return);
     }
 
+    /// Show the buffer of the dragged tab in the split it moved to, now that
+    /// the drag ended
+    fn show_drag_moved(self: *Self) void {
+        const buffer_ref = self.drag_moved_shown orelse return;
+        self.drag_moved_shown = null;
+        self.show_in_its_split(buffer_ref);
+    }
+
+    /// Show a buffer in the split it belongs to, closing its editor in another split
+    fn show_in_its_split(_: *Self, buffer_ref: Buffer.Ref) void {
+        const buffer_manager = tui.get_buffer_manager() orelse return;
+        const mv = tui.mainview() orelse return;
+        const buffer = buffer_manager.buffer_from_ref(buffer_ref) orelse return;
+        if (mv.get_editor_for_buffer(buffer)) |editor| {
+            // dragged back to the split it is shown in
+            if (mv.get_view_for_editor(editor) == buffer.get_last_view()) return;
+            editor.close_editor() catch {};
+        }
+        navigate_to_buffer(buffer_ref);
+    }
+
+    /// The shown buffer of the dragged tab moved from the split from_view to
+    /// another split: show it there when the drag ends. A split left without
+    /// tabs closes now, closing its editor does not end the drag.
+    fn defer_show(self: *Self, buffer_ref: Buffer.Ref, from_view: ?usize, shown: bool) void {
+        if (!shown) return;
+        if (self.drag_moved_shown == null) self.drag_moved_shown = buffer_ref;
+        for (self.tabs) |*tab| if (tab.view == from_view) return;
+        const buffer_manager = tui.get_buffer_manager() orelse return;
+        const mv = tui.mainview() orelse return;
+        const buffer = buffer_manager.buffer_from_ref(buffer_ref) orelse return;
+        if (mv.get_editor_for_buffer(buffer)) |editor| editor.close_editor() catch {};
+    }
+
     fn move_tab_to(self: *Self, dst_idx: usize, src_idx: usize) void {
         if (dst_idx == src_idx) return;
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
         const mv = tui.mainview() orelse return;
+        // dragged into another split, the tab goes where the mouse is
+        const dragged = self.dragging_ref != null and self.dragging_ref == self.tabs[src_idx].buffer_ref;
 
         // self.tabs must be restored before anything that can re-enter this widget
         const old_view, const new_view, const src_buffer_ref = blk: {
@@ -733,6 +981,10 @@ pub const TabBar = struct {
 
             if (new_view == old_view) {
                 tabs.insert(self.allocator, dst_idx, src_tab) catch @panic("OOM move_tab_to");
+            } else if (dragged) {
+                // before the tab it is dragged over, which moved down by one if it was after
+                const at = if (src_idx < dst_idx) dst_idx - 1 else dst_idx;
+                tabs.insert(self.allocator, at, src_tab) catch @panic("OOM move_tab_to");
             } else {
                 if (new_view orelse 0 < old_view orelse 0)
                     tabs.append(self.allocator, src_tab) catch @panic("OOM move_tab_to")
@@ -748,20 +1000,23 @@ pub const TabBar = struct {
         if (new_view != old_view) {
             if (buffer) |buf| {
                 buf.set_last_view(new_view);
-                if (mv.get_editor_for_buffer(buf)) |editor|
+                if (dragged)
+                    self.defer_show(src_buffer_ref, old_view, active)
+                else if (mv.get_editor_for_buffer(buf)) |editor|
                     editor.close_editor() catch {};
             }
         }
 
         const drag_source, _ = tui.get_drag_source();
         self.update_tab_widgets(drag_source) catch {};
-        if (active)
+        if (active and !dragged)
             navigate_to_buffer(src_buffer_ref);
     }
 
     fn move_tab_to_view(self: *Self, new_view: usize, src_idx: usize) void {
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
         const mv = tui.mainview() orelse return;
+        const dragged = self.dragging_ref != null and self.dragging_ref == self.tabs[src_idx].buffer_ref;
 
         // self.tabs must be restored before anything that can re-enter this widget
         const old_view, const src_buffer_ref = blk: {
@@ -782,14 +1037,16 @@ pub const TabBar = struct {
         if (new_view != old_view) {
             if (buffer) |buf| {
                 buf.set_last_view(new_view);
-                if (mv.get_editor_for_buffer(buf)) |editor|
+                if (dragged)
+                    self.defer_show(src_buffer_ref, old_view, active)
+                else if (mv.get_editor_for_buffer(buf)) |editor|
                     editor.close_editor() catch {};
             }
         }
 
         const drag_source, _ = tui.get_drag_source();
         self.update_tab_widgets(drag_source) catch {};
-        if (active and new_view != old_view)
+        if (active and new_view != old_view and !dragged)
             navigate_to_buffer(src_buffer_ref);
     }
 
@@ -919,6 +1176,7 @@ const Tab = struct {
             .on_click = Tab.on_click,
             .on_click2 = Tab.on_click2,
             .on_click3 = Tab.on_click3,
+            .on_mouse = Tab.on_mouse,
             .on_layout = Tab.layout,
             .on_render = Tab.render,
             .on_event = EventHandler.bind(tabbar, TabBar.handle_event),
@@ -938,6 +1196,14 @@ const Tab = struct {
             };
             tp.self_pid().send(.{ "cmd", "navigate", .{ .file = buffer.get_file_path() } }) catch {};
         }
+    }
+
+    fn on_mouse(self: *@This(), btn: *ButtonType, m: tp.message) error{Exit}!bool {
+        // a drag starts with a press on the tab, not with drag events reaching it
+        // because it is where an interrupted drag started
+        if (btn.left_press == null and try m.match(.{ MouseEvent.Type.drag, MouseEvent.Button.left, tp.more }))
+            return true;
+        return self.tabbar.scroll_tabs(self.view, m);
     }
 
     fn on_click2(self: *@This(), _: *ButtonType, _: Widget.Pos) void {
@@ -1100,6 +1366,7 @@ const drop_target = struct {
             .label = &.{},
             .on_layout = @This().layout,
             .on_render = @This().render,
+            .on_mouse = @This().on_mouse,
             .on_event = EventHandler.bind(tabbar, TabBar.handle_event),
             .cursor = .default,
             .drag_tolerance = .none,
@@ -1122,6 +1389,10 @@ const drop_target = struct {
     fn layout(_: *@This(), _: *ButtonType) Widget.Layout {
         return .dynamic;
     }
+
+    fn on_mouse(self: *@This(), _: *ButtonType, m: tp.message) error{Exit}!bool {
+        return self.tabbar.scroll_tabs(self.view, m);
+    }
 };
 
 const spacer = struct {
@@ -1130,6 +1401,8 @@ const spacer = struct {
     on_event: ?EventHandler,
     style: *const Style,
     view: usize,
+    /// the tab bar it separates tabs of, which scrolls with the mouse wheel over it
+    tabbar: ?*TabBar,
 
     const Self = @This();
 
@@ -1139,6 +1412,7 @@ const spacer = struct {
         style: *const Style,
         view: usize,
         event_handler: ?EventHandler,
+        tabbar: ?*TabBar,
     ) @import("widget.zig").CreateError!Widget {
         const self: *Self = try allocator.create(Self);
         errdefer allocator.destroy(self);
@@ -1148,6 +1422,7 @@ const spacer = struct {
             .on_event = event_handler,
             .style = style,
             .view = view,
+            .tabbar = tabbar,
         };
         return Widget.to(self);
     }
@@ -1183,6 +1458,7 @@ const spacer = struct {
             if (self.on_event) |h| h.send(from, m) catch {};
             return true;
         }
+        if (self.tabbar) |tabbar| return tabbar.scroll_tabs(self.view, m);
         return false;
     }
 };

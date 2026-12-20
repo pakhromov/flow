@@ -174,7 +174,9 @@ pub fn handle_resize(self: *Self, box_: Widget.Box) void {
 
     self.layer.clip = self.region();
     self.layer.z_index = self.z();
-    self.scroll_px = self.clamp_scroll(self.scroll_px);
+    // only the destination is a whole cell in the terminal: rounding the
+    // position too would undo the steps of an animation towards the end
+    self.scroll_px = std.math.clamp(self.scroll_px, 0, self.max_scroll_px());
     self.scroll_dest_px = self.clamp_scroll(self.scroll_dest_px);
     self.layout_inner();
 }
@@ -256,9 +258,16 @@ fn clamp_scroll(self: *const Self, px: i32) i32 {
 
 pub fn scroll_to_px(self: *Self, px: i32) void {
     const v = self.clamp_scroll(px);
-    if (v == self.scroll_dest_px and v == self.scroll_px) return;
+    // the same destination, as at the ends of the content, keeps the running
+    // animation, starting it again would slow it down near its end
+    if (v == self.scroll_dest_px) return;
+    const moving = self.scroll_px != self.scroll_dest_px;
+    const same_direction = (v > self.scroll_px) == (self.scroll_dest_px > self.scroll_px);
+    const step = self.animation_step;
     self.scroll_dest_px = v;
     self.update_animation_step();
+    // a destination further on in the same direction does not slow it down either
+    if (moving and same_direction) self.animation_step = @max(self.animation_step, step);
     tui.need_render(@src());
 }
 

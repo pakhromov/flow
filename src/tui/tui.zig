@@ -68,6 +68,11 @@ render_pid: ?tp.pid = null,
 top_layer_: ?*renderer.Layer = null,
 top_layer_handle: ?renderer.Layer.Handle = null,
 top_layer_id_: ?renderer.Layer.Id = null,
+drop_layer_: ?*renderer.Layer = null,
+drop_layer_handle: ?renderer.Layer.Handle = null,
+drop_layer_id_: ?renderer.Layer.Id = null,
+/// the drop indicator layer was submitted in this frame
+drop_layer_used: bool = false,
 stdio_capture_stdout: ?tp.pid = null,
 stdio_capture_stderr: ?tp.pid = null,
 stdio_capture_cleanup: ?crash.CleanupHandle = null,
@@ -491,6 +496,7 @@ fn deinit_stdio_capture(self: *Self) void {
 }
 
 fn deinit(self: *Self) void {
+    if (self.drop_layer_) |layer| layer.deinit();
     log.unsubscribe() catch {};
     if (self.rc_server) |*rcs| rcs.shutdown();
     if (@TypeOf(self.dbus_client) != void) if (self.dbus_client) |*dbc| {
@@ -4092,6 +4098,48 @@ pub fn palette_opacity() u8 {
     return current().palette_opacity_();
 }
 
+/// A translucent layer over the area something dragged would be dropped in,
+/// for this frame, below the top layer that the dragged item is drawn in. The
+/// layer is kept while it is shown each frame: `fresh` says that it is new, and
+/// so blank, as when its size changed.
+pub fn drop_indicator_layer(box: @import("Box.zig")) ?struct { plane: renderer.Plane, fresh: bool } {
+    const self = current();
+    if (self.drop_layer_used) return null;
+    const level: renderer.Layer.Level = @fromBackingInt(@intCast(@backingInt(renderer.Layer.Level.top) - 1));
+    if (self.drop_layer_) |layer| {
+        const plane_ = layer.plane();
+        if (plane_.dim_y() != box.h or plane_.dim_x() != box.w) {
+            layer.deinit();
+            self.drop_layer_ = null;
+        }
+    }
+    const fresh = self.drop_layer_ == null;
+    if (fresh) {
+        const id = self.drop_layer_id_ orelse blk: {
+            const new_id = renderer.Layer.next_id();
+            self.drop_layer_id_ = new_id;
+            break :blk new_id;
+        };
+        self.drop_layer_ = renderer.Layer.init(self.allocator, .{
+            .h = @intCast(box.h),
+            .w = @intCast(box.w),
+            .id = id,
+        }) catch return null;
+        self.drop_layer_.?.z_index = level;
+    }
+    self.drop_layer_used = true;
+    self.drop_layer_handle = self.rdr_.submit_layer(.{
+        .src = self.drop_layer_.?,
+        .dst = self.rdr_.stdplane().window,
+        .y = @intCast(box.y),
+        .x = @intCast(box.x),
+        .alpha = 0x60,
+        .z_index = level,
+        .blend = .src_over,
+    });
+    return .{ .plane = self.drop_layer_.?.plane(), .fresh = fresh };
+}
+
 pub fn have_top_layer() bool {
     const self = current();
     return self.top_layer_ != null;
@@ -4103,6 +4151,13 @@ fn top_layer_reset(self: *Self) void {
         self.top_layer_ = null;
         self.top_layer_handle = null;
     }
+    // the drop indicator is kept while it is shown and freed after a frame without it
+    if (self.drop_layer_) |drop_layer_| if (!self.drop_layer_used) {
+        drop_layer_.deinit();
+        self.drop_layer_ = null;
+    };
+    self.drop_layer_used = false;
+    self.drop_layer_handle = null;
 }
 
 pub fn egc_chunk_width(chunk: []const u8, abs_col: usize, tab_width: usize) usize {
