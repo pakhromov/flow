@@ -262,6 +262,25 @@ pub const Editor = struct {
     cursels_tabstops: std.ArrayList([]CurSel) = .empty,
     selection_mode: SelectMode = .char,
     selection_drag_initial: ?Selection = null,
+    /// where the right button was pressed, for rectangular selections, in rows
+    /// and columns of the buffer, the column may be beyond the end of the line
+    rectangle_anchor: ?struct { row: usize, col: usize } = null,
+    /// the number of cursors of the rectangular selection made by dragging the
+    /// mouse, which the cursors are while there are still as many, 0 for none
+    rectangle_cursels: usize = 0,
+    /// the cursors kept from before the rectangular selection being made, when
+    /// it is added to them, with their meta in rectangle_base_arena
+    rectangle_base: std.ArrayList(CurSel) = .empty,
+    rectangle_base_arena: ?std.heap.ArenaAllocator = null,
+    /// the buffer when the right button was pressed: an edit while dragging
+    /// finishes the rectangular selection, the cursors kept would be stale
+    rectangle_root: ?Buffer.Root = null,
+    /// the parts of the selections on the rows drawn, for drawing them, with
+    /// the index of the first part of every row in selection_spans
+    selection_spans: std.ArrayList(SelectionSpan) = .empty,
+    selection_span_rows: std.ArrayList(usize) = .empty,
+    /// a rectangular selection was reported to the handlers, as no selection
+    last_rectangle: bool = false,
     target_column: ?Cursor = null,
     filter_: ?struct {
         arg0: ?[]const u8,
@@ -923,6 +942,10 @@ pub const Editor = struct {
 
     fn deinit(self: *Self) void {
         if (self.scroll_layer) |*sl| sl.deinit();
+        self.rectangle_base.deinit(self.allocator);
+        if (self.rectangle_base_arena) |*arena| arena.deinit();
+        self.selection_spans.deinit(self.allocator);
+        self.selection_span_rows.deinit(self.allocator);
         var meta: std.Io.Writer.Allocating = .init(self.allocator);
         defer meta.deinit();
         if (self.buffer) |_| self.write_state(&meta.writer) catch {};
@@ -1577,6 +1600,7 @@ pub const Editor = struct {
     }
 
     pub fn push_cursor(self: *Self) !void {
+        self.rectangle_cursels = 0;
         const primary = self.cursels.getLastOrNull() orelse CurSel{} orelse CurSel{};
         (try self.cursels.addOne(self.allocator)).* = primary;
     }
@@ -1835,6 +1859,14 @@ pub const Editor = struct {
         return self.scroll_anim.animating() or self.hscroll_anim.animating() or self.syntax_refresh_full or info_box_more;
     }
 
+    const SelectionSpan = struct {
+        /// the row drawn
+        y: usize,
+        /// the columns of the buffer, the end is not selected
+        begin_col: usize,
+        end_col: usize,
+    };
+
     const CellType = enum {
         empty,
         character,
@@ -1997,6 +2029,10 @@ pub const Editor = struct {
                             break :blk null;
             break :blk pc_row;
         } else null;
+        self.collect_selection_spans() catch {
+            self.selection_spans.clearRetainingCapacity();
+            self.selection_span_rows.clearRetainingCapacity();
+        };
         var ctx_: ctx = .{
             .self = self,
             .buf_row = self.view.row,
@@ -2272,18 +2308,53 @@ pub const Editor = struct {
         return null;
     }
 
+    /// Collect the parts of the selections on the rows drawn, once per frame,
+    /// so that drawing a cell looks only at the selections on its row
+    fn collect_selection_spans(self: *Self) error{OutOfMemory}!void {
+        const rows = self.draw_rows();
+        self.selection_spans.clearRetainingCapacity();
+        self.selection_span_rows.clearRetainingCapacity();
+        try self.selection_span_rows.appendNTimes(self.allocator, 0, rows + 1);
+        var spans: std.ArrayList(SelectionSpan) = .empty;
+        defer spans.deinit(self.allocator);
+        const first_row = self.view.row;
+        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+            var sel = cursel.selection orelse continue;
+            sel.normalize();
+            if (sel.end.row < first_row or sel.begin.row >= first_row + rows) continue;
+            for (@max(sel.begin.row, first_row)..@min(sel.end.row, first_row + rows - 1) + 1) |row| {
+                try spans.append(self.allocator, .{
+                    .y = row - first_row,
+                    .begin_col = if (sel.begin.row < row) 0 else sel.begin.col,
+                    .end_col = if (row < sel.end.row) std.math.maxInt(u32) else sel.end.col,
+                });
+                self.selection_span_rows.items[row - first_row + 1] += 1;
+            }
+        };
+        // ordered by row: the counts become the index of the first part of each row
+        for (1..rows + 1) |y| self.selection_span_rows.items[y] += self.selection_span_rows.items[y - 1];
+        try self.selection_spans.resize(self.allocator, spans.items.len);
+        const next = try self.allocator.dupe(usize, self.selection_span_rows.items[0..rows]);
+        defer self.allocator.free(next);
+        for (spans.items) |span| {
+            self.selection_spans.items[next[span.y]] = span;
+            next[span.y] += 1;
+        }
+    }
+
     fn render_selections(self: *const Self, theme: *const Widget.Theme, cell: *Cell) void {
         var y: i32 = undefined;
         var x: i32 = undefined;
         self.plane.cursor_yx(&y, &x);
-
-        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel|
-            if (cursel.selection) |sel_| {
-                var sel = sel_;
-                sel.normalize();
-                if (self.is_point_in_selection(sel, y, x))
-                    return self.render_selection_cell(theme, cell);
-            };
+        if (y < 0 or x < 0) return;
+        const row: usize = @intCast(y);
+        if (row + 1 >= self.selection_span_rows.items.len) return;
+        const col = self.view.col + @as(usize, @intCast(x));
+        const rows = self.selection_span_rows.items;
+        for (self.selection_spans.items[rows[row]..rows[row + 1]]) |span| {
+            if (span.begin_col <= col and col < span.end_col)
+                return self.render_selection_cell(theme, cell);
+        }
     }
 
     fn render_file_link_highlight(self: *Self, theme: *const Widget.Theme) void {
@@ -3000,10 +3071,15 @@ pub const Editor = struct {
             try self.send_editor_pos(lines, &primary.cursor);
         }
 
-        if (primary.selection) |primary_selection_| {
+        // a rectangular selection is not a text to find other occurrences of
+        const rectangle = self.rectangle_cursels > 1 and self.cursels.items.len == self.rectangle_cursels;
+        defer self.last_rectangle = rectangle;
+        if (rectangle) {
+            if (!self.last_rectangle) try self.send_editor_selection_removed();
+        } else if (primary.selection) |primary_selection_| {
             var primary_selection = primary_selection_;
             primary_selection.normalize();
-            if (self.last.primary.selection) |last_selection_| {
+            if (if (self.last_rectangle) null else self.last.primary.selection) |last_selection_| {
                 var last_selection = last_selection_;
                 last_selection.normalize();
                 if (!primary_selection.eql(last_selection))
@@ -3380,6 +3456,7 @@ pub const Editor = struct {
 
     fn clear_all_cursors(self: *Self) void {
         self.cursels.clearRetainingCapacity();
+        self.rectangle_cursels = 0;
     }
 
     fn cursor_count(self: *const Self) usize {
@@ -3475,6 +3552,7 @@ pub const Editor = struct {
         var primary = self.get_primary().*;
         primary.disable_selection();
         self.cursels.clearRetainingCapacity();
+        self.rectangle_cursels = 0;
         self.cursels.addOneAssumeCapacity().* = primary;
         for (self.matches.items) |*match_| if (match_.*) |*match| {
             match.has_selection = false;
@@ -4360,6 +4438,221 @@ pub const Editor = struct {
         self.clamp_mouse(now);
     }
 
+    /// Select the rectangle from where the right button was pressed to the
+    /// screen cell y, x, after the cursors kept with `rectangle_base`:
+    /// the same columns on every line, one selection per line. Lines that end
+    /// before the columns are left out, selections on lines that end within
+    /// them stop at the end of the line and a rectangle without width gives
+    /// a cursor on every line.
+    pub fn rectangle_drag(self: *Self, y: c_int, x: c_int, now: std.Io.Timestamp) void {
+        const anchor = self.rectangle_anchor orelse return;
+        const root = self.buf_root() catch return;
+        // edited while dragging: the rectangle is finished, its cursors moved
+        // with the edit
+        if (root != self.rectangle_root) {
+            self.rectangle_anchor = null;
+            return;
+        }
+        const last_row = root.lines() - 1;
+        // beyond the edges of the view, to scroll there
+        const row = @min(if (y < 0) self.view.row -| @as(usize, @intCast(-y)) else self.view.row + @as(usize, @intCast(y)), last_row);
+        const col = if (x < 0) self.view.col -| @as(usize, @intCast(-x)) else self.view.col + @as(usize, @intCast(x));
+        const left = @min(anchor.col, col);
+        const right = @max(anchor.col, col);
+        // the cursors kept, as they were before the rectangle, sharing the
+        // meta in rectangle_base_arena
+        self.cursels.clearRetainingCapacity();
+        for (self.rectangle_base.items) |kept|
+            (self.cursels.addOne(self.allocator) catch return).* = kept;
+        const base = self.cursels.items.len;
+        var mouse_col = col;
+        // from the click to the mouse, so that the primary cursor, the last
+        // one, is on the row of the mouse
+        var r = @min(anchor.row, last_row);
+        while (true) : (r = if (row > r) r + 1 else r - 1) {
+            const line = rectangle_line(root, r, anchor.col, col, right, self.metrics);
+            if (r == row) mouse_col = line.mouse_col;
+            const in_rectangle = if (right > left) line.width > left else line.width >= left;
+            if (in_rectangle) {
+                const begin: Cursor = .{ .row = r, .col = line.anchor_col, .target = line.anchor_col };
+                const end: Cursor = .{ .row = r, .col = line.mouse_col, .target = line.mouse_col };
+                (self.cursels.addOne(self.allocator) catch return).* = .{
+                    .cursor = end,
+                    .selection = if (begin.eql(end)) null else .{ .begin = begin, .end = end },
+                };
+            }
+            if (r == row) break;
+        }
+        // every line ends before the columns: a cursor where the mouse is
+        const mouse_cursor: Cursor = .{ .row = row, .col = mouse_col, .target = mouse_col };
+        if (self.cursels.items.len == base)
+            (self.cursels.addOne(self.allocator) catch return).* = .{ .cursor = mouse_cursor };
+        // the rectangle can overlap the cursors kept, keys typed while dragging
+        // must not see both
+        self.merge_cursels() catch {};
+        self.rectangle_cursels = self.cursels.items.len;
+        self.selection_mode = .char;
+        // scroll to the row of the mouse, which can be left out of the rectangle
+        var dest: View = self.view;
+        if (self.scroll_anim.animating()) dest.row = self.scroll_anim.dest().cell;
+        dest.clamp_offset(&mouse_cursor, true, 0);
+        self.update_scroll_dest_abs(dest.row, now);
+        if (dest.col != self.view.col) self.hscroll_anim.jump_to(.at(dest.col));
+        self.view.col = dest.col;
+    }
+
+    /// The columns of a line of a rectangular selection, from one walk along
+    /// the line that stops after the right edge of the rectangle: the columns
+    /// of the anchor and the mouse, moved to the beginning of the character
+    /// they are in or to the end of the line, and the width of the line, or
+    /// more than `right` if it is longer
+    fn rectangle_line(root: Buffer.Root, row: usize, anchor_col: usize, mouse_col: usize, right: usize, metrics: Buffer.Metrics) struct { width: usize, anchor_col: usize, mouse_col: usize } {
+        const Ctx = struct {
+            col: usize = 0,
+            right: usize,
+            targets: [2]usize,
+            found: [2]?usize = .{ null, null },
+            fn walker(ctx_: *anyopaque, egc: []const u8, wcwidth: usize, _: Buffer.Metrics) Buffer.Walker {
+                const ctx: *@This() = @ptrCast(@alignCast(ctx_));
+                if (egc[0] == '\n') return Buffer.Walker.stop;
+                for (ctx.targets, &ctx.found) |target, *found| {
+                    if (found.* == null and target < ctx.col + wcwidth) found.* = ctx.col;
+                }
+                ctx.col += wcwidth;
+                return if (ctx.col > ctx.right) Buffer.Walker.stop else Buffer.Walker.keep_walking;
+            }
+        };
+        var ctx: Ctx = .{ .right = right, .targets = .{ anchor_col, mouse_col } };
+        root.walk_egc_forward(row, Ctx.walker, &ctx, metrics) catch {};
+        // a column not in a character is beyond the end of the line
+        return .{
+            .width = ctx.col,
+            .anchor_col = ctx.found[0] orelse ctx.col,
+            .mouse_col = ctx.found[1] orelse ctx.col,
+        };
+    }
+
+    /// Remember the cursors to keep while making a rectangular selection, or
+    /// none when it replaces them
+    pub fn keep_rectangle_base(self: *Self, keep: bool) error{OutOfMemory}!void {
+        self.rectangle_root = self.buf_root() catch null;
+        self.rectangle_base.clearRetainingCapacity();
+        if (self.rectangle_base_arena) |*arena| {
+            // the cursors kept by the last rectangular selection share the
+            // meta of rectangle_base_arena, and so do the copies of them saved
+            // for undo: move it out before reusing it
+            for ([_][]?CurSel{ self.cursels.items, self.cursels_saved.items }) |cursels|
+                for (cursels) |*cursel_| if (cursel_.*) |*cursel| {
+                    cursel.meta = try SmallRaw.from_raw(self.cursels_meta_arena.allocator(), cursel.meta.raw());
+                };
+            // only its cursor and selection are compared
+            self.last.primary.meta = .empty;
+            _ = arena.reset(.retain_capacity);
+        }
+        if (!keep) return;
+        if (self.rectangle_base_arena == null)
+            self.rectangle_base_arena = .init(self.allocator);
+        const arena = self.rectangle_base_arena.?.allocator();
+        for (self.cursels.items) |cursel_| if (cursel_) |cursel| {
+            var kept = cursel;
+            kept.meta = try SmallRaw.from_raw(arena, cursel.meta.raw());
+            try self.rectangle_base.append(self.allocator, kept);
+        };
+    }
+
+    /// Merge overlapping selections and remove duplicate cursors and cursors
+    /// inside selections, as collapse_cursors does, by sorting the cursors
+    /// instead of comparing every pair. The cursors left keep their order, the
+    /// last one, the primary cursor, stays last.
+    fn merge_cursels(self: *Self) error{OutOfMemory}!void {
+        const items = self.cursels.items;
+        const Bounds = struct { lo: Cursor, hi: Cursor };
+        const bounds = try self.allocator.alloc(Bounds, items.len);
+        defer self.allocator.free(bounds);
+        const order = try self.allocator.alloc(usize, items.len);
+        defer self.allocator.free(order);
+        var n: usize = 0;
+        for (items, 0..) |cursel_, i| if (cursel_) |cursel| {
+            bounds[i] = if (cursel.selection) |sel_| blk: {
+                var sel = sel_;
+                sel.normalize();
+                break :blk .{ .lo = sel.begin, .hi = sel.end };
+            } else .{ .lo = cursel.cursor, .hi = cursel.cursor };
+            order[n] = i;
+            n += 1;
+        };
+        // by beginning, selections before the cursors where they begin
+        std.mem.sort(usize, order[0..n], bounds, struct {
+            fn less(b: []const Bounds, x: usize, y: usize) bool {
+                if (!b[x].lo.eql(b[y].lo)) return b[y].lo.right_of(b[x].lo);
+                return b[x].hi.right_of(b[y].hi);
+            }
+        }.less);
+        var group_start: usize = 0;
+        while (group_start < n) {
+            const g = order[group_start];
+            const lo = bounds[g].lo;
+            var hi = bounds[g].hi;
+            var survivor = g;
+            // the members of the group: what overlaps the selection so far, or
+            // equals the cursor
+            var end = group_start + 1;
+            while (end < n) : (end += 1) {
+                const b = bounds[order[end]];
+                const joins = if (hi.right_of(lo))
+                    (if (b.hi.right_of(b.lo)) !b.lo.right_of(hi) else hi.right_of(b.lo))
+                else
+                    b.lo.eql(lo);
+                if (!joins) break;
+                if (b.hi.right_of(hi)) hi = b.hi;
+                survivor = @max(survivor, order[end]);
+            }
+            if (end - group_start > 1) {
+                const reversed = if (items[survivor].?.selection) |sel| sel.is_reversed() else false;
+                for (order[group_start..end]) |member| if (member != survivor) {
+                    items[member] = null;
+                };
+                const cursel = &items[survivor].?;
+                if (hi.right_of(lo)) {
+                    cursel.selection = if (reversed) .{ .begin = hi, .end = lo } else .{ .begin = lo, .end = hi };
+                    cursel.cursor = cursel.selection.?.end;
+                } else {
+                    cursel.selection = null;
+                    cursel.cursor = lo;
+                }
+                cursel.cursor.target = cursel.cursor.col;
+            }
+            group_start = end;
+        }
+        var kept: usize = 0;
+        for (items) |cursel| if (cursel != null) {
+            items[kept] = cursel;
+            kept += 1;
+        };
+        self.cursels.shrinkRetainingCapacity(kept);
+    }
+
+    /// The indices of the cursors in the order of the buffer, when they are
+    /// rectangular selections, which copying, cutting and pasting go through
+    /// in that order, null otherwise. Free with self.allocator.
+    fn rectangle_order(self: *const Self) error{OutOfMemory}!?[]usize {
+        if (self.rectangle_cursels < 2 or self.cursels.items.len != self.rectangle_cursels) return null;
+        const order = try self.allocator.alloc(usize, self.cursels.items.len);
+        for (order, 0..) |*index, i| index.* = i;
+        std.mem.sort(usize, order, self.cursels.items, struct {
+            fn first(cursel: CurSel) Cursor {
+                const sel = cursel.selection orelse return cursel.cursor;
+                return if (sel.is_reversed()) sel.end else sel.begin;
+            }
+            fn less(cursels: []const ?CurSel, a: usize, b: usize) bool {
+                const pos_a = first(cursels[a] orelse return false);
+                const pos_b = first(cursels[b] orelse return true);
+                return pos_a.row < pos_b.row or (pos_a.row == pos_b.row and pos_a.col < pos_b.col);
+            }
+        }.less);
+        return order;
+    }
+
     pub fn drag_to(self: *Self, ctx: Context) Result {
         var y: i32 = 0;
         var x: i32 = 0;
@@ -4642,12 +4935,17 @@ pub const Editor = struct {
         var root = b.root;
         const clipboard = tui.clipboard();
         clipboard.start_group();
-        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
-            if (cursel.selection == null)
-                self.select_line_at_cursor(root, cursel, .include_eol);
-            const cut_text, root = try self.cut_selection(root, cursel, clipboard.allocator);
-            clipboard.add_chunk(cut_text);
-        };
+        const order = try self.rectangle_order();
+        defer if (order) |o| self.allocator.free(o);
+        for (0..self.cursels.items.len) |i| {
+            const cursel_ = &self.cursels.items[if (order) |o| o[i] else i];
+            if (cursel_.*) |*cursel| {
+                if (cursel.selection == null)
+                    self.select_line_at_cursor(root, cursel, .include_eol);
+                const cut_text, root = try self.cut_selection(root, cursel, clipboard.allocator);
+                clipboard.add_chunk(cut_text);
+            }
+        }
         try self.update_buf(root, ctx.now);
         self.clamp(ctx.now);
         try tui.clipboard_send_to_system();
@@ -4658,13 +4956,18 @@ pub const Editor = struct {
         const root = self.buf_root() catch return;
         const clipboard = tui.clipboard();
         clipboard.start_group();
-        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
-            const sel = if (cursel.selection) |sel| sel else blk: {
-                self.select_line_at_cursor(root, cursel, .include_eol);
-                break :blk cursel.selection orelse continue;
-            };
-            clipboard.add_chunk(try copy_selection(root, sel, clipboard.allocator, self.metrics));
-        };
+        const order = try self.rectangle_order();
+        defer if (order) |o| self.allocator.free(o);
+        for (0..self.cursels.items.len) |i| {
+            const cursel_ = &self.cursels.items[if (order) |o| o[i] else i];
+            if (cursel_.*) |*cursel| {
+                const sel = if (cursel.selection) |sel| sel else blk: {
+                    self.select_line_at_cursor(root, cursel, .include_eol);
+                    break :blk cursel.selection orelse continue;
+                };
+                clipboard.add_chunk(try copy_selection(root, sel, clipboard.allocator, self.metrics));
+            }
+        }
         return tui.clipboard_send_to_system();
     }
     pub const copy_meta: Meta = .{ .description = "Copy selection to clipboard" };
@@ -4862,6 +5165,19 @@ pub const Editor = struct {
                 root = try self.insert(root, cursel, item.text, b.allocator);
                 if (item.text[item.text.len - 1] != '\n')
                     root = try self.insert(root, cursel, "\n", b.allocator);
+            }
+        } else if (try self.rectangle_order()) |order| {
+            defer self.allocator.free(order);
+            // rectangular selections in the order of the buffer, the first
+            // entry in the first one, from the last one up
+            var k = order.len;
+            while (k > 0) {
+                k -= 1;
+                if (self.cursels.items[order[k]]) |*cursel| {
+                    const text = clipboard_entries[k % clipboard_entries.len].text;
+                    root = try self.insert(root, cursel, text, b.allocator);
+                    bytes += text.len;
+                }
             }
         } else {
             var cursel_idx = self.cursels.items.len - 1;
@@ -10190,6 +10506,8 @@ pub const EditorWidget = struct {
     last_btn_x: c_int = 0,
     last_btn_y: c_int = 0,
     right_click: enum { none, pressed, dragged } = .none,
+    /// the cell the right button was pressed in, to tell a click from a drag
+    right_press_cell: ?MouseEvent.Cell = null,
 
     hover: bool = false,
     hover_timer: ?tp.Cancellable = null,
@@ -10491,12 +10809,12 @@ pub const EditorWidget = struct {
 
     fn mouse_drag_event(self: *Self, mouse_type: MouseEvent.Type, btn: MouseEvent.Button, coord: MouseEvent.Coord) Result {
         if (mouse_type != .drag) return;
-        return (switch (btn) {
-            .left => &mouse_drag_button1,
-            .middle => &mouse_drag_button2,
-            .right => &mouse_drag_button3,
-            else => return,
-        })(self, coord);
+        return switch (btn) {
+            .left => self.mouse_drag_button1(coord),
+            .middle => mouse_drag_button2(self, coord),
+            .right => self.mouse_drag_button3(coord),
+            else => {},
+        };
     }
 
     fn mouse_pos_abs(self: *Self, coord: MouseEvent.Coord) struct { c_int, c_int } {
@@ -10515,6 +10833,7 @@ pub const EditorWidget = struct {
             self.last_btn_x = x_;
         }
         const mouse = tui.get_mouse_commands();
+        self.editor.rectangle_cursels = 0;
         if (self.last_btn == .left) {
             const click_time_ms = root_mod.get_now().toMilliseconds() - self.last_btn_time_ms;
             if (click_time_ms <= double_click_time_ms and
@@ -10556,14 +10875,29 @@ pub const EditorWidget = struct {
 
     fn mouse_drag_button2(_: *Self, _: MouseEvent.Coord) Result {}
 
-    fn mouse_click_button3(self: *Self, _: MouseEvent.Coord, _: tui.MouseActions) Result {
+    fn mouse_click_button3(self: *Self, coord: MouseEvent.Coord, actions: tui.MouseActions) Result {
         self.right_click = .pressed;
+        self.right_press_cell = coord.to_cell(self.editor.content_geometry());
+        // dragging selects a rectangle from here
+        const y_, const x_ = self.mouse_pos_abs(coord);
+        self.editor.rectangle_anchor = if (y_ >= 0 and x_ >= 0) .{
+            .row = self.editor.view.row + @as(usize, @intCast(y_)),
+            .col = self.editor.view.col + @as(usize, @intCast(x_)),
+        } else null;
+        // with the modifier of alternate clicks, the rectangle is added to the cursors
+        self.editor.keep_rectangle_base(actions.alt_click) catch {};
     }
 
     fn mouse_drag_button3(self: *Self, coord: MouseEvent.Coord) Result {
-        self.right_click = .dragged;
+        if (self.editor.rectangle_anchor == null) return;
+        // a click that moves within its cell still opens the context menu
+        if (self.right_click == .pressed) if (self.right_press_cell) |press| {
+            const cell = coord.to_cell(self.editor.content_geometry());
+            if (cell.row == press.row and cell.col == press.col) return;
+        };
         const y_, const x_ = self.mouse_pos_abs(coord);
-        try self.editor.secondary_drag(y_, x_);
+        self.right_click = .dragged;
+        self.editor.rectangle_drag(y_, x_, root_mod.get_now());
     }
 
     fn open_context_menu(self: *Self, coord: MouseEvent.Coord) Result {
