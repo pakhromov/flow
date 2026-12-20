@@ -29,6 +29,26 @@ const InlineVcsDiff = @import("config").InlineVcsDiff;
 
 const State = struct { width: usize = 0 };
 
+/// The elements of the gutter, in the order of the gutter option
+const Element = union(enum) {
+    /// diagnostics and the code action indicator, shown with gutter_symbols
+    indicators,
+    linenumbers,
+    /// the marks of the changes from version control
+    diffs,
+    /// blank columns
+    spacer: usize,
+};
+const max_elements = 16;
+
+/// where the elements are drawn, in columns of the gutter
+const Columns = struct {
+    indicators: ?usize = null,
+    linenumbers: ?usize = null,
+    diffs: ?usize = null,
+    width: usize = 0,
+};
+
 allocator: Allocator,
 plane: Plane,
 parent: Widget,
@@ -39,7 +59,13 @@ line: usize = 0,
 line_number_mode: ?LineNumberMode = null,
 line_number_style: DigitStyle,
 symbols: bool,
+/// the width of the line numbers
 width: usize,
+elements: [max_elements]Element = undefined,
+elements_len: usize = 0,
+/// the gutter option the elements are from, to follow changes of the config,
+/// null before it is parsed
+elements_hash: ?u64 = null,
 editor: *ed.Editor,
 scroll_layer: ScrollLayer = undefined,
 editor_widget: ?Widget = null,
@@ -60,12 +86,13 @@ pub fn create(allocator: Allocator, parent: Widget, event_source: Widget, editor
         .line_number_mode = tui.config().gutter_line_numbers_mode,
         .line_number_style = tui.config().gutter_line_numbers_style,
         .symbols = tui.config().gutter_symbols,
-        .width = undefined,
+        .width = 0,
         .editor = editor,
         .differ = try diff.create(),
         .inline_vcs_diff = tui.config().inline_vcs_diff,
     };
     self.scroll_layer = try ScrollLayer.init(allocator, layer_id);
+    self.sync_elements();
     self.update_width();
     try tui.message_filters().add(MessageFilter.bind(self, filter_receive));
     try event_source.subscribe(EventHandler.bind(self, handle_event));
@@ -152,6 +179,73 @@ pub fn receive(self: *Self, from: tp.pid_ref, m: tp.message) error{Exit}!bool {
     return false;
 }
 
+/// Parse the gutter option again when it changed, as when the config is reloaded
+fn sync_elements(self: *Self) void {
+    const descriptor = tui.config().gutter;
+    const hash = std.hash.Wyhash.hash(0, descriptor);
+    // also when it gives no elements, its errors are logged once
+    if (self.elements_hash == hash) return;
+    self.parse_elements(descriptor);
+    self.elements_hash = hash;
+}
+
+/// Parse the gutter option, element names separated by spaces, `spacer` may
+/// be followed by `:` and its number of columns
+fn parse_elements(self: *Self, descriptor: []const u8) void {
+    const logger = @import("log").logger("gutter");
+    self.elements_len = 0;
+    var it = std.mem.tokenizeScalar(u8, descriptor, ' ');
+    while (it.next()) |item| {
+        var parts = std.mem.splitScalar(u8, item, ':');
+        const name = parts.next() orelse continue;
+        const arg = parts.next();
+        const element: Element = if (std.mem.eql(u8, name, "indicators"))
+            .indicators
+        else if (std.mem.eql(u8, name, "linenumbers"))
+            .linenumbers
+        else if (std.mem.eql(u8, name, "diffs"))
+            .diffs
+        else if (std.mem.eql(u8, name, "spacer"))
+            .{ .spacer = if (arg) |n| std.fmt.parseInt(usize, n, 10) catch 1 else 1 }
+        else {
+            logger.print_err("config", "unknown gutter element \"{s}\", known are: indicators linenumbers diffs spacer", .{name});
+            continue;
+        };
+        const duplicate = element != .spacer and for (self.elements[0..self.elements_len]) |e| {
+            if (std.meta.activeTag(e) == std.meta.activeTag(element)) break true;
+        } else false;
+        if (duplicate) {
+            logger.print_err("config", "gutter element \"{s}\" given more than once", .{name});
+            continue;
+        }
+        if (self.elements_len >= max_elements) break;
+        self.elements[self.elements_len] = element;
+        self.elements_len += 1;
+    }
+}
+
+/// The columns of the elements, from their order, the line numbers being
+/// as wide as they need, nothing for elements that are turned off
+fn columns(self: *const Self) Columns {
+    var result: Columns = .{};
+    for (self.elements[0..self.elements_len]) |element| switch (element) {
+        .indicators => if (self.symbols) {
+            result.indicators = result.width;
+            result.width += 1;
+        },
+        .linenumbers => if (self.line_number_mode != .none) {
+            result.linenumbers = result.width;
+            result.width += self.width;
+        },
+        .diffs => {
+            result.diffs = result.width;
+            result.width += 1;
+        },
+        .spacer => |n| result.width += n,
+    };
+    return result;
+}
+
 fn update_width(self: *Self) void {
     if (self.line_number_mode == .none) return;
     const minimum = tui.config().gutter_width_minimum;
@@ -166,16 +260,26 @@ fn update_width(self: *Self) void {
                 break :blk width;
             },
         };
-    self.width = if (self.line_number_mode == .relative and width > minimum) minimum else @max(width, 2);
-    self.width += if (self.symbols) 3 else 1;
+    // relative numbers are the distances to the current line, which shows its
+    // own number: wide enough for both, the farthest rows drawn being at the
+    // ends of the view, one more with the partially shown row of smooth scrolling
+    const top: usize = self.view_top;
+    const bottom = top + self.view_rows();
+    const distance = @max(
+        if (self.line > top) self.line - top else top - self.line,
+        if (self.line > bottom) self.line - bottom else bottom - self.line,
+    );
+    const relative_width = @max(int_width(self.line + 1), int_width(distance));
+    self.width = if (self.line_number_mode == .relative and width > minimum) @max(minimum, relative_width) else @max(width, 2);
 }
 
 pub fn layout(self: *Self) Widget.Layout {
+    self.sync_elements();
     return .{ .static = self.get_width() };
 }
 
 inline fn get_width(self: *Self) usize {
-    return if (self.line_number_mode != .none) self.width else if (self.symbols) 3 else 1;
+    return self.columns().width;
 }
 
 fn get_numbering_mode(self: *const Self) LineNumberMode {
@@ -223,7 +327,7 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
         .none => self.render_none(theme),
     }
     self.render_diff_line_backgrounds(theme);
-    if (self.symbols) {
+    if (self.columns().indicators != null) {
         self.render_diagnostics(theme);
         self.render_code_action_indicator(theme);
     }
@@ -285,10 +389,15 @@ pub fn render_relative(self: *Self, theme: *const Widget.Theme) void {
         const val = @abs(if (linenum == 0) line else linenum);
 
         self.plane.cursor_move_yx(@intCast(pos), 0);
-        if (val > 999999)
-            _ = self.plane.print_aligned_right(@intCast(pos), "==> ", .{}) catch {}
-        else
-            self.print_digits(val, self.line_number_style) catch {};
+        if (val > 999999) {
+            // within the column of the line numbers
+            if (self.columns().linenumbers) |col| {
+                const marker = "==> ";
+                const shown = marker[marker.len -| self.width..];
+                self.plane.cursor_move_yx(@intCast(pos), @intCast(col + self.width - shown.len));
+                _ = self.plane.putstr(shown) catch {};
+            }
+        } else self.print_digits(val, self.line_number_style) catch {};
 
         self.render_focused_line(pos, abs_linenum - 1);
         if (highlight() and linenum == 0)
@@ -424,9 +533,10 @@ inline fn render_diff(self: *Self, sym: Diff, pos: usize, linenum: usize, theme:
 
     const end = diff_symbol_end(sym);
     if (end <= linenum) return;
+    const col = self.columns().diffs orelse return;
     var rows = @min(end - linenum, self.view_rows() -| pos);
     while (rows > 0) : (rows -= 1) {
-        self.plane.cursor_move_yx(@intCast(pos + rows - 1), @intCast(self.get_width() - 1));
+        self.plane.cursor_move_yx(@intCast(pos + rows - 1), @intCast(col));
         var cell = self.plane.cell_init();
         _ = self.plane.at_cursor_cell(&cell) catch return;
         cell.set_style_fg(switch (sym.kind) {
@@ -453,7 +563,8 @@ fn code_action_indicator_y(self: *const Self) ?usize {
 
 fn render_code_action_indicator(self: *Self, theme: *const Widget.Theme) void {
     const y = self.code_action_indicator_y() orelse return;
-    self.plane.cursor_move_yx(@intCast(y), 0);
+    const col = self.columns().indicators orelse return;
+    self.plane.cursor_move_yx(@intCast(y), @intCast(col));
     var cell = self.plane.cell_init();
     _ = self.plane.at_cursor_cell(&cell) catch return;
     cell.set_style_fg(theme.editor_warning);
@@ -477,7 +588,8 @@ fn render_diagnostic(self: *Self, diag: *const ed.Diagnostic, theme: *const Widg
         .Hint => "",
     };
     const y = row - self.view_top;
-    self.plane.cursor_move_yx(@intCast(y), 0);
+    const col = self.columns().indicators orelse return;
+    self.plane.cursor_move_yx(@intCast(y), @intCast(col));
     var cell = self.plane.cell_init();
     _ = self.plane.at_cursor_cell(&cell) catch return;
     cell.set_style_fg(style_);
@@ -534,14 +646,16 @@ const menu: Menu = .{ .items = &.{
 fn is_code_action_indicator(self: *const Self, coord: MouseEvent.Coord) bool {
     const cell = coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane)));
     const y = self.code_action_indicator_y() orelse return false;
-    return cell.col == 0 and cell.row == y;
+    const col = self.columns().indicators orelse return false;
+    return cell.col == col and cell.row == y;
 }
 
 /// the change whose diff symbol is under the mouse
 fn change_at(self: *const Self, coord: MouseEvent.Coord) ?Diff {
     if (!tui.config().gutter_diffs) return null;
     const cell = coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane)));
-    if (cell.row < 0 or cell.col < 0 or cell.col != @as(i32, self.plane.dim_x()) - 1) return null;
+    const col = self.columns().diffs orelse return null;
+    if (cell.row < 0 or cell.col != col) return null;
     return self.editor.get_change_at(self.view_top + @as(usize, @intCast(cell.row)));
 }
 
@@ -783,8 +897,11 @@ fn print_digits(self: *Self, n_: anytype, style_: DigitStyle) !void {
         if (n == 0) break;
     }
     std.mem.reverse([]const u8, digits.items);
-    self.plane.cursor_move_yx(@intCast(self.plane.cursor_y()), @intCast(self.width -| digits.items.len -| 1));
-    for (digits.items) |digit| _ = try self.plane.putstr(digit);
+    // right aligned in the column of the line numbers, never beyond it
+    const col = self.columns().linenumbers orelse return;
+    const shown = digits.items[digits.items.len -| self.width..];
+    self.plane.cursor_move_yx(@intCast(self.plane.cursor_y()), @intCast(col + self.width - shown.len));
+    for (shown) |digit| _ = try self.plane.putstr(digit);
 }
 
 pub fn print_digit(plane: *Plane, n: anytype, style_: DigitStyle) !void {
