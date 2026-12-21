@@ -273,6 +273,16 @@ changed interactively with keybindings.
 rendering scrolling animations. Set to 0 to disable scrolling animation
 altogether.
 
+`wrap_lines` turns on soft wrapping: a line wider than the view continues
+on the next screen rows instead of scrolling sideways. The text is not
+changed. The `toggle_wrap_lines` command (in the Editor display menu)
+turns it on and off. `wrap_indent` sets where the continued rows of a line
+start: `none` at the left edge, `same` (the default) under the first
+character of the line, or `extra`, further in by the indent size. Up, Down,
+Home and End move by screen rows, Vim mode moves by screen rows with `gj`,
+`gk` and the arrow keys. Files larger than 8 MiB, or with lines wider than
+262144 columns, are not wrapped.
+
 `background_syntax` controls where Flow Control does parsing for syntax
 highlighting.
 

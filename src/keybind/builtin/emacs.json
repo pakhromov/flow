@@ -17,8 +17,8 @@
             ["ctrl+k", ["select_end"], ["cut"]],
             ["ctrl+w", "cut"],
 
-            ["ctrl+p", "move_up"],
-            ["ctrl+n", "move_down"],
+            ["ctrl+p", "move_row_up"],
+            ["ctrl+n", "move_row_down"],
             ["ctrl+b", "move_left"],
             ["ctrl+f", "move_right"],
             ["alt+b", "move_word_left"],
@@ -83,8 +83,8 @@
             ["ctrl+w", ["cut"], ["enter_mode", "normal"], ["cancel"]],
             ["alt+w", ["copy"], ["enter_mode", "normal"], ["cancel"]],
 
-            ["ctrl+p", "select_up"],
-            ["ctrl+n", "select_down"],
+            ["ctrl+p", "select_row_up"],
+            ["ctrl+n", "select_row_down"],
             ["ctrl+b", "select_left"],
             ["ctrl+f", "select_right"],
             ["alt+b", "select_word_left"],

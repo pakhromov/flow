@@ -75,7 +75,8 @@ pub fn handle_event(self: *Self, _: tp.pid_ref, m: tp.message) tp.result {
     var size: u32 = 0;
     var view: u32 = 0;
     var pos: u32 = 0;
-    if (try m.match(.{ "E", "view", tp.extract(&size), tp.extract(&view), tp.extract(&pos) }))
+    // the rows of the whole text, which differ from the lines with wrapping
+    if (try m.match(.{ "E", "view", tp.any, tp.extract(&view), tp.any, tp.extract(&size), tp.extract(&pos) }))
         self.set(size, view, pos);
 }
 

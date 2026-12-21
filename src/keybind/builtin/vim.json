@@ -56,8 +56,10 @@
             ["k", "move_up_vim"],
             ["l", "move_right_vim"],
             ["<Left>", "move_left_vim"],
-            ["<Down>", "move_down_vim"],
-            ["<Up>", "move_up_vim"],
+            ["<Down>", "move_row_down_vim"],
+            ["<Up>", "move_row_up_vim"],
+            ["gj", "move_row_down_vim"],
+            ["gk", "move_row_up_vim"],
             ["<Right>", "move_right_vim"],
 
             ["w", "move_word_right_vim"],

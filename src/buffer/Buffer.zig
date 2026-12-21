@@ -39,6 +39,7 @@ pub const Manager = @import("Manager.zig");
 pub const Cursor = @import("Cursor.zig");
 pub const Nudge = @import("Nudge.zig");
 pub const View = @import("View.zig");
+pub const wrap = @import("wrap.zig");
 pub const Selection = @import("Selection.zig");
 pub const CurSel = @import("CurSel.zig");
 

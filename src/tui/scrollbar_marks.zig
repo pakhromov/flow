@@ -24,6 +24,8 @@ events: [kinds.len]std.ArrayList(isize) = @splat(.empty),
 last: struct {
     root: ?Buffer.Root = null,
     lines: usize = 0,
+    /// the rows of the lines change with wrapping
+    wrap_generation: usize = 0,
     positions: usize = 0,
     match_token: usize = 0,
     match_type: @FieldType(Editor, "match_type") = .none,
@@ -102,7 +104,8 @@ fn open_menu(self: *Self, coord: MouseEvent.Coord) void {
 fn click_at(self: *Self, y: i32) void {
     const positions = self.track_positions();
     if (y < 0 or positions == 0) return;
-    const lines = (self.editor.buf_root() catch return).lines();
+    // the rows of the whole text, which differ from the lines with wrapping
+    const lines = self.editor.text_row_count();
     const pos = @min(@as(usize, @intCast(y)) * braille_rows.len, positions - 1);
     const row: usize = @intCast(@as(u128, pos) * lines / positions);
     _ = self.event_sink.msg(.{ "scroll_to", row -| self.editor.view.rows / 2 }) catch {};
@@ -140,9 +143,12 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
 fn update(self: *Self) !void {
     const editor = self.editor;
     const root = try editor.buf_root();
-    const lines = root.lines();
+    // the rows of the whole text, which differ from the lines with wrapping
+    const lines = editor.text_row_count();
+    const wrap_generation = if (editor.wrap_map() != null) editor.text_layouts.wrap_generation else 0;
     const positions = self.track_positions();
     if (root == self.last.root and lines == self.last.lines and positions == self.last.positions and
+        wrap_generation == self.last.wrap_generation and
         editor.match_token == self.last.match_token and editor.match_type == self.last.match_type and
         editor.matches.items.len == self.last.matches and cursels_eql(self.last.cursels.items, editor.cursels.items))
         return;
@@ -151,6 +157,7 @@ fn update(self: *Self) !void {
     try self.last.cursels.appendSlice(self.allocator, editor.cursels.items);
     self.last.root = root;
     self.last.lines = lines;
+    self.last.wrap_generation = wrap_generation;
     self.last.positions = positions;
     self.last.match_token = editor.match_token;
     self.last.match_type = editor.match_type;
@@ -194,10 +201,12 @@ fn update(self: *Self) !void {
     }
 }
 
+/// `lines` are the rows of the whole text, see Editor.top_row
 fn add_range(self: *Self, kind: Kind, sel: Buffer.Selection, lines: usize) void {
     const events = self.events[@backingInt(kind) - 1].items;
-    const begin = sel.begin.row;
-    const end = @min(@max(begin + 1, sel.end.row + @intFromBool(sel.end.col > 0)), lines);
+    const begin = self.editor.text_row_of_line(sel.begin.row);
+    const end_line = @max(sel.begin.row + 1, sel.end.row + @intFromBool(sel.end.col > 0));
+    const end = @min(@max(begin + 1, self.editor.text_row_of_line(end_line)), lines);
     if (begin >= end) return;
     const positions = events.len - 1;
     events[project(begin, positions, lines)] += 1;

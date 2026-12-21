@@ -304,7 +304,7 @@ fn mouse_args(ctx: command.Context) !MouseArgs {
 fn mouse_pos(ed: *Editor, root: Buffer.Root, args: MouseArgs) ?Cursor {
     if (args.y < 0 or args.x < 0) return null;
     var pos: Cursor = .{};
-    pos.move_abs(root, &ed.view, @intCast(args.y), @intCast(args.x), ed.metrics) catch return null;
+    ed.move_cursor_to_screen(root, &pos, args.y, args.x);
     pos.target = pos.col;
     return pos;
 }
@@ -324,6 +324,8 @@ fn collapse_range(root: Buffer.Root, sel: Selection, metrics: Buffer.Metrics) er
 const Direction = enum { forward, backward };
 
 fn place(root: Buffer.Root, cursel: *CurSel, sel: Selection, movement: Movement, metrics: Buffer.Metrics) void {
+    // moved otherwise than by screen rows: what they kept is gone
+    cursel.screen_x = null;
     if (movement != .beam) return set_range(root, cursel, sel, metrics);
     cursel.selection = null;
     cursel.cursor = sel.end;
@@ -567,16 +569,17 @@ fn vertical_motion(ctx: command.Context, direction: Direction, movement: Movemen
         const sel = range_of(root, cursel, ed.metrics);
         var pos = cursor_char(root, sel, ed.metrics);
         if (pos.eql(cursel.cursor)) pos.target = cursel.cursor.target;
-        const row = switch (direction) {
-            .forward => @min(pos.row + repeat, last),
-            .backward => pos.row -| repeat,
-        };
-        if (movement == .extend and row == last and (root.line_width(row, ed.metrics) catch 0) == 0) continue;
-        for (0..repeat) |_| (switch (direction) {
-            .forward => pos.move_down(root, ed.metrics),
-            .backward => pos.move_up(root, ed.metrics),
-        }) catch break;
+        // by screen rows with wrapping
+        for (0..repeat) |_| ed.move_cursor_screen_row(root, cursel, &pos, switch (direction) {
+            .forward => .down,
+            .backward => .up,
+        }, false) catch break;
+        // not onto the empty line at the end, where it really goes
+        if (movement == .extend and pos.row == last and (root.line_width(pos.row, ed.metrics) catch 0) == 0) continue;
+        // what moving by screen rows kept, for the next move
+        const screen_x = cursel.screen_x;
         place(root, cursel, put_cursor(root, sel, pos, movement, ed.metrics), movement, ed.metrics);
+        cursel.screen_x = screen_x;
         cursel.cursor.target = pos.target;
     };
     merge_ranges(ed);
@@ -663,23 +666,37 @@ fn page_motion(ctx: command.Context, page: Page, movement: Movement) command.Res
     const mv = tui.mainview() orelse return;
     const ed = mv.get_active_editor() orelse return;
     const root = try ed.buf_root();
-    const screen = ed.screen_cursor(&ed.get_primary().cursor);
+    const screen = ed.get_primary_scr();
     for (ed.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
         const sel = range_of(root, cursel, ed.metrics);
         var pos = cursor_char(root, sel, ed.metrics);
         if (pos.eql(cursel.cursor)) pos.target = cursel.cursor.target;
-        switch (page) {
+        // by screen rows with wrapping
+        if (ed.wrap_map() != null) {
+            const rows = switch (page) {
+                .up, .down => ed.view.rows,
+                .half_up, .half_down => ed.view.rows / 2,
+            };
+            for (0..rows) |_| ed.move_cursor_screen_row(root, cursel, &pos, switch (page) {
+                .up, .half_up => .up,
+                .down, .half_down => .down,
+            }, false) catch break;
+        } else switch (page) {
             .up => pos.move_page_up(root, &ed.view, ed.metrics),
             .down => pos.move_page_down(root, &ed.view, ed.metrics),
             .half_up => pos.move_half_page_up(root, &ed.view, ed.metrics),
             .half_down => pos.move_half_page_down(root, &ed.view, ed.metrics),
         }
+        // what moving by screen rows kept, for the next move
+        const screen_x = cursel.screen_x;
         place(root, cursel, put_cursor(root, sel, pos, movement, ed.metrics), movement, ed.metrics);
+        cursel.screen_x = screen_x;
         cursel.cursor.target = pos.target;
     };
     merge_ranges(ed);
     if (screen) |cursor|
-        ed.update_scroll_dest_abs(ed.get_primary().cursor.row -| cursor.row, ctx.now)
+        // the cursor, moved, stays in its screen row
+        ed.update_scroll_dest_abs(ed.primary_text_row() -| cursor.row, ctx.now)
     else
         ed.clamp(ctx.now);
 }
@@ -2406,6 +2423,8 @@ const cmds_ = struct {
         if (click.alt_click or click.jump) return mouse_click_helix(undefined, ctx);
         const root = try ed.buf_root();
         const pos = mouse_pos(ed, root, click) orelse return;
+        // placed by the mouse, not where moving up and down left it
+        ed.get_primary().screen_x = null;
         const sel = range_of(root, ed.get_primary(), ed.metrics);
         ed.cancel_all_selections();
         set_range(root, ed.get_primary(), put_cursor(root, sel, pos, .extend, ed.metrics), ed.metrics);
@@ -2418,6 +2437,8 @@ const cmds_ = struct {
         const ed = mv.get_active_editor() orelse return;
         const root = try ed.buf_root();
         const pos = mouse_pos(ed, root, try mouse_args(ctx)) orelse return;
+        // placed by the mouse, not where moving up and down left it
+        ed.get_primary().screen_x = null;
         var word: CurSel = .{ .cursor = pos };
         select_inner_word(root, &word, ed.metrics) catch {};
         ed.cancel_all_selections();
@@ -2431,6 +2452,8 @@ const cmds_ = struct {
         const ed = mv.get_active_editor() orelse return;
         const root = try ed.buf_root();
         const pos = mouse_pos(ed, root, try mouse_args(ctx)) orelse return;
+        // placed by the mouse, not where moving up and down left it
+        ed.get_primary().screen_x = null;
         var line: Selection = .from_cursor(&pos);
         line.begin.move_begin();
         line.end.move_end(root, ed.metrics);
@@ -2447,6 +2470,8 @@ const cmds_ = struct {
         const drag = try mouse_args(ctx);
         const root = try ed.buf_root();
         const pos = mouse_pos(ed, root, .{ .y = @max(drag.y, 0), .x = @max(drag.x, 0) }) orelse return;
+        // placed by the mouse, not where moving up and down left it
+        ed.get_primary().screen_x = null;
         const primary = ed.get_primary();
         set_range(root, primary, put_cursor(root, range_of(root, primary, ed.metrics), pos, .extend, ed.metrics), ed.metrics);
         ed.clamp(ctx.now);

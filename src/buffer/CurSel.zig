@@ -8,6 +8,20 @@ const Selection = @import("Selection.zig");
 cursor: Cursor = Cursor{},
 selection: ?Selection = null,
 meta: SmallRaw = .empty,
+/// with soft wrapping, the screen column kept by moving up and down screen
+/// rows, for the cursor while it is where that last left it
+screen_x: ?ScreenX = null,
+
+pub const ScreenX = struct {
+    x: usize,
+    row: usize,
+    col: usize,
+    /// a selection was extended to the end of a screen row, where the next
+    /// row begins: the position is at the end of the row before
+    row_end: bool = false,
+    /// the buffer root it was kept for: an edit makes it stale
+    root: usize = 0,
+};
 
 pub const List = std.ArrayList(?Self);
 const Self = @This();

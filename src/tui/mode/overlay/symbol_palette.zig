@@ -40,7 +40,7 @@ pub fn load_entries(palette: *Type) !usize {
     var max_label_len: usize = 0;
 
     palette.value.start = editor.get_primary().*;
-    palette.value.view = editor.view;
+    palette.value.view = editor.view_position();
     var iter: []const u8 = mv.symbols.items;
     while (iter.len > 0) {
         var cbor_item: cbor.Raw = .empty;
@@ -181,5 +181,5 @@ pub fn updated(palette: *Type, button_: ?*Type.ButtonType) !void {
 pub fn cancel(palette: *Type, ctx: command.Context) !void {
     const editor = tui.get_active_editor() orelse return;
     editor.clear_matches();
-    editor.update_scroll_dest_abs(palette.value.view.row, ctx.now);
+    editor.scroll_to_view(palette.value.view, ctx.now);
 }

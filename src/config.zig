@@ -49,6 +49,8 @@ highlight_columns: []const u16 = &.{ 80, 100, 120 },
 highlight_columns_alpha: u8 = 240,
 highlight_columns_enabled: bool = false,
 whitespace_mode: WhitespaceMode = .indent,
+wrap_lines: bool = false,
+wrap_indent: WrapIndent = .same,
 inline_diagnostics: InlineDiagnostics = .all,
 inline_diagnostics_alignment: Alignment = .right,
 inline_vcs_blame: bool = false,
@@ -429,6 +431,13 @@ pub const HoverInfoMode = enum {
 pub const CodeOverflow = enum {
     wrap,
     scroll,
+};
+
+/// where the continued rows of a soft wrapped line start
+pub const WrapIndent = enum {
+    none,
+    same,
+    extra,
 };
 
 pub const Alignment = enum {

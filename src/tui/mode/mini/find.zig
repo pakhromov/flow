@@ -42,7 +42,7 @@ pub fn create(allocator: Allocator, ctx: command.Context) !struct { tui.Mode, tu
         .mini_editor = mini_editor,
         .find_mode = editor.find_mode orelse default_find_mode(),
         .last_input = .empty,
-        .start_view = editor.view,
+        .start_view = editor.view_position(),
         .start_cursor = editor.get_primary().cursor,
         .editor = editor,
     };
@@ -138,7 +138,7 @@ fn cmd(self: *Self, name_: []const u8, ctx: command.Context) tp.result {
 fn reset(self: *Self, now: Timestamp) void {
     self.editor.get_primary().selection = null;
     self.editor.get_primary().cursor = self.start_cursor;
-    self.editor.scroll_to(self.start_view.row, now);
+    self.editor.scroll_to_view(self.start_view, now);
     self.editor.clear_matches();
 }
 

@@ -22,6 +22,7 @@ const tui = @import("tui.zig");
 const SessionContext = @import("SessionContext");
 const Menu = @import("Menu.zig");
 const ed = @import("editor.zig");
+const TextLayout = @import("TextLayout.zig");
 const ScrollLayer = @import("ScrollLayer.zig");
 const DigitStyle = @import("config").DigitStyle;
 const LineNumberMode = @import("config").LineNumberMode;
@@ -55,6 +56,9 @@ parent: Widget,
 
 lines: u32 = 0,
 view_top: u32 = 1,
+/// while drawing, the row of the whole text the gutter is drawn from, see
+/// top_row
+render_top: ?usize = null,
 line: usize = 0,
 line_number_mode: ?LineNumberMode = null,
 line_number_style: DigitStyle,
@@ -124,7 +128,7 @@ pub fn handle_event(self: *Self, _: tp.pid_ref, m: tp.message) tp.result {
         return self.diff_update(false) catch |e| return tp.exit_error(e, @errorReturnTrace());
     if (try m.match(.{ "E", "update" }) or try m.match(.{ "E", "save", tp.more }))
         return self.diff_update(self.lines == 0) catch |e| return tp.exit_error(e, @errorReturnTrace());
-    if (try m.match(.{ "E", "view", tp.extract(&self.lines), tp.any, tp.extract(&self.view_top) }))
+    if (try m.match(.{ "E", "view", tp.extract(&self.lines), tp.any, tp.extract(&self.view_top), tp.more }))
         return self.update_width();
     if (try m.match(.{ "E", "pos", tp.extract(&self.lines), tp.extract(&self.line), tp.more }))
         return self.update_width();
@@ -332,9 +336,8 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
     const widget_plane = self.plane;
     defer self.plane = widget_plane;
     // drawn from the same row as the text it shares a smooth scroll region of the terminal with
-    const view_top = self.view_top;
-    defer self.view_top = view_top;
-    if (self.editor.smooth_top) |top| self.view_top = @intCast(top);
+    self.render_top = self.editor.smooth_top orelse self.editor.top_row();
+    defer self.render_top = null;
     self.scroll_layer.prepare(&widget_plane, widget_plane.dim_y() + @intFromBool(self.editor.scroll_offset() > 0), widget_plane.dim_x());
     self.plane = self.scroll_layer.plane;
     self.plane.set_base_style(theme.editor);
@@ -358,138 +361,114 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
     return false;
 }
 
-pub fn render_none(self: *Self, theme: *const Widget.Theme) void {
-    var pos: usize = 0;
-    var linenum = self.view_top + 1;
-    var rows = self.view_rows();
+const RowNumber = struct {
+    /// the gutter row
+    pos: usize,
+    /// the buffer line, from 1
+    linenum: usize,
+};
+
+/// Draw what every mode draws on the rows of the text, and call `number`
+/// for the first row of every line, where its number goes
+fn render_rows(self: *Self, theme: *const Widget.Theme, ctx: anytype, comptime number: fn (@TypeOf(ctx), *Self, *const Widget.Theme, RowNumber) void) void {
     var diff_symbols = self.editor.changes.items;
-    while (rows > 0) : (rows -= 1) {
-        if (linenum > self.lines) return;
-        self.render_focused_line(pos, linenum - 1);
-        if (highlight() and linenum == self.line + 1)
+    for (self.editor.layout_at(self.render_top orelse self.editor.top_row(), self.view_rows(), self.editor.view.cols).rows.items, 0..) |row, pos| {
+        if (row.line >= self.lines) return;
+        const linenum = row.line + 1;
+        if (row.first) number(ctx, self, theme, .{ .pos = pos, .linenum = linenum });
+        self.render_focused_line(pos, row.line);
+        if (highlight() and row.line == self.line)
             self.render_line_highlight(pos, theme);
-        self.render_diff_symbols(&diff_symbols, pos, linenum, theme);
-        pos += 1;
-        linenum += 1;
+        self.render_diff_symbols(&diff_symbols, pos, row, theme);
     }
+}
+
+pub fn render_none(self: *Self, theme: *const Widget.Theme) void {
+    self.render_rows(theme, {}, struct {
+        fn number(_: void, _: *Self, _: *const Widget.Theme, _: RowNumber) void {}
+    }.number);
 }
 
 pub fn render_linear(self: *Self, theme: *const Widget.Theme) void {
-    var pos: usize = 0;
-    var linenum = self.view_top + 1;
-    var rows = self.view_rows();
-    var diff_symbols = self.editor.changes.items;
-    while (rows > 0) : (rows -= 1) {
-        if (linenum > self.lines) return;
-        if (linenum == self.line + 1) {
-            self.plane.set_style(.{ .fg = theme.editor_gutter_active.fg });
-            self.plane.on_styles(styles.bold);
-        } else {
-            self.plane.set_style(.{ .fg = theme.editor_gutter.fg });
-            self.plane.off_styles(styles.bold);
+    self.render_rows(theme, {}, struct {
+        fn number(_: void, gutter: *Self, theme_: *const Widget.Theme, at: RowNumber) void {
+            if (at.linenum == gutter.line + 1) {
+                gutter.plane.set_style(.{ .fg = theme_.editor_gutter_active.fg });
+                gutter.plane.on_styles(styles.bold);
+            } else {
+                gutter.plane.set_style(.{ .fg = theme_.editor_gutter.fg });
+                gutter.plane.off_styles(styles.bold);
+            }
+            gutter.plane.cursor_move_yx(@intCast(at.pos), 0);
+            gutter.print_digits(at.linenum, gutter.line_number_style) catch {};
         }
-        self.plane.cursor_move_yx(@intCast(pos), 0);
-        try self.print_digits(linenum, self.line_number_style);
-        self.render_focused_line(pos, linenum - 1);
-        if (highlight() and linenum == self.line + 1)
-            self.render_line_highlight(pos, theme);
-        self.render_diff_symbols(&diff_symbols, pos, linenum, theme);
-        pos += 1;
-        linenum += 1;
-    }
+    }.number);
 }
 
 pub fn render_relative(self: *Self, theme: *const Widget.Theme) void {
-    const row: isize = @intCast(self.view_top + 1);
-    const line: isize = @intCast(self.line + 1);
-    var pos: usize = 0;
-    var linenum: isize = row - line;
-    var abs_linenum = self.view_top + 1;
-    var rows = self.view_rows();
-    var diff_symbols = self.editor.changes.items;
-    while (rows > 0) : (rows -= 1) {
-        if (self.lines > @as(u32, @intCast(row)) and pos > self.lines - @as(u32, @intCast(row))) return;
-        self.plane.set_style(if (linenum == 0) theme.editor_gutter_active else theme.editor_gutter);
-        const val = @abs(if (linenum == 0) line else linenum);
+    self.render_rows(theme, {}, struct {
+        fn number(_: void, gutter: *Self, theme_: *const Widget.Theme, at: RowNumber) void {
+            const line: isize = @intCast(gutter.line + 1);
+            const linenum: isize = @as(isize, @intCast(at.linenum)) - line;
+            gutter.plane.set_style(if (linenum == 0) theme_.editor_gutter_active else theme_.editor_gutter);
+            const val = @abs(if (linenum == 0) line else linenum);
 
-        self.plane.cursor_move_yx(@intCast(pos), 0);
-        if (val > 999999) {
-            // within the column of the line numbers
-            if (self.columns().linenumbers) |col| {
-                const marker = "==> ";
-                const shown = marker[marker.len -| self.width..];
-                self.plane.cursor_move_yx(@intCast(pos), @intCast(col + self.width - shown.len));
-                _ = self.plane.putstr(shown) catch {};
-            }
-        } else self.print_digits(val, self.line_number_style) catch {};
-
-        self.render_focused_line(pos, abs_linenum - 1);
-        if (highlight() and linenum == 0)
-            self.render_line_highlight(pos, theme);
-        self.render_diff_symbols(&diff_symbols, pos, abs_linenum, theme);
-        pos += 1;
-        linenum += 1;
-        abs_linenum += 1;
-    }
+            gutter.plane.cursor_move_yx(@intCast(at.pos), 0);
+            if (val > 999999) {
+                // within the column of the line numbers
+                if (gutter.columns().linenumbers) |col| {
+                    const marker = "==> ";
+                    const shown = marker[marker.len -| gutter.width..];
+                    gutter.plane.cursor_move_yx(@intCast(at.pos), @intCast(col + gutter.width - shown.len));
+                    _ = gutter.plane.putstr(shown) catch {};
+                }
+            } else gutter.print_digits(val, gutter.line_number_style) catch {};
+        }
+    }.number);
 }
 
 pub fn render_current(self: *Self, theme: *const Widget.Theme) void {
-    var pos: usize = 0;
-    var linenum = self.view_top + 1;
-    var rows = self.view_rows();
-    var diff_symbols = self.editor.changes.items;
-    while (rows > 0) : (rows -= 1) {
-        if (linenum > self.lines) return;
-        if (linenum == self.line + 1) {
-            self.plane.cursor_move_yx(@intCast(pos), 0);
-            self.plane.set_style(.{ .fg = theme.editor_gutter_active.fg });
-            self.plane.on_styles(styles.bold);
-            try self.print_digits(linenum, self.line_number_style);
+    self.render_rows(theme, {}, struct {
+        fn number(_: void, gutter: *Self, theme_: *const Widget.Theme, at: RowNumber) void {
+            if (at.linenum != gutter.line + 1) return;
+            gutter.plane.cursor_move_yx(@intCast(at.pos), 0);
+            gutter.plane.set_style(.{ .fg = theme_.editor_gutter_active.fg });
+            gutter.plane.on_styles(styles.bold);
+            gutter.print_digits(at.linenum, gutter.line_number_style) catch {};
         }
-        self.render_focused_line(pos, linenum - 1);
-        if (highlight() and linenum == self.line + 1) self.render_line_highlight(pos, theme);
-        self.render_diff_symbols(&diff_symbols, pos, linenum, theme);
-        pos += 1;
-        linenum += 1;
-    }
+    }.number);
 }
 
 pub fn render_multiples_of_n(self: *Self, theme: *const Widget.Theme, n: u32) void {
-    var pos: usize = 0;
-    var linenum = self.view_top + 1;
-    var rows = self.view_rows();
-    var diff_symbols = self.editor.changes.items;
-    while (rows > 0) : (rows -= 1) {
-        if (linenum > self.lines) return;
-        const multiple_of_n = linenum % n == 0;
-        const current_line = linenum == self.line + 1;
-        if (current_line or multiple_of_n) {
-            self.plane.cursor_move_yx(@intCast(pos), 0);
+    self.render_rows(theme, n, struct {
+        fn number(n_: u32, gutter: *Self, theme_: *const Widget.Theme, at: RowNumber) void {
+            const multiple_of_n = at.linenum % n_ == 0;
+            const current_line = at.linenum == gutter.line + 1;
+            if (!current_line and !multiple_of_n) return;
+            gutter.plane.cursor_move_yx(@intCast(at.pos), 0);
             if (current_line) {
-                self.plane.set_style(.{ .fg = theme.editor_gutter_active.fg });
-                self.plane.on_styles(styles.bold);
+                gutter.plane.set_style(.{ .fg = theme_.editor_gutter_active.fg });
+                gutter.plane.on_styles(styles.bold);
             } else {
-                self.plane.set_style(.{ .fg = theme.editor_gutter.fg });
-                self.plane.off_styles(styles.bold);
+                gutter.plane.set_style(.{ .fg = theme_.editor_gutter.fg });
+                gutter.plane.off_styles(styles.bold);
             }
-            try self.print_digits(linenum, self.line_number_style);
+            gutter.print_digits(at.linenum, gutter.line_number_style) catch {};
         }
-        self.render_focused_line(pos, linenum - 1);
-        if (current_line and highlight()) self.render_line_highlight(pos, theme);
-        self.render_diff_symbols(&diff_symbols, pos, linenum, theme);
-        pos += 1;
-        linenum += 1;
-    }
+    }.number);
 }
 
 fn render_diff_line_backgrounds(self: *Self, theme: *const Widget.Theme) void {
     if (theme.diff_editor_gutter_inserted_line.bg == null and theme.diff_editor_gutter_removed_line.bg == null) return;
-    const lines = self.allocator.alloc(?ed.DiffLine, self.view_rows()) catch return;
+    const rows = self.editor.layout_at(self.render_top orelse self.editor.top_row(), self.view_rows(), self.editor.view.cols).rows.items;
+    if (rows.len == 0) return;
+    const first_line = rows[0].line;
+    const lines = self.allocator.alloc(?ed.DiffLine, rows[rows.len - 1].line + 1 - first_line) catch return;
     defer self.allocator.free(lines);
-    self.editor.get_diff_lines(self.view_top, lines);
-    self.editor.get_vcs_changed_lines(self.view_top, lines);
-    for (lines, 0..) |line, pos| {
-        const line_style = switch (line orelse continue) {
+    self.editor.get_diff_lines(first_line, lines);
+    self.editor.get_vcs_changed_lines(first_line, lines);
+    for (rows, 0..) |row, pos| {
+        const line_style = switch (lines[row.line - first_line] orelse continue) {
             .inserted => theme.diff_editor_gutter_inserted_line,
             .removed => theme.diff_editor_gutter_removed_line,
         };
@@ -529,25 +508,23 @@ inline fn diff_symbol_end(sym: Diff) usize {
     return sym.line + if (sym.kind == .delete) 1 else @max(sym.lines, 1);
 }
 
-inline fn render_diff_symbols(self: *Self, diff_symbols: *[]Diff, pos: usize, linenum_: usize, theme: *const Widget.Theme) void {
+/// the diff symbols of the changes on gutter row `pos`: `diff_symbols` are in
+/// line order and keep the position from one row to the next
+inline fn render_diff_symbols(self: *Self, diff_symbols: *[]Diff, pos: usize, row: TextLayout.Row, theme: *const Widget.Theme) void {
     if (!tui.config().gutter_diffs) return;
-    const linenum = linenum_ - 1;
-    if (diff_symbols.len == 0) return;
-    while (diff_symbol_end((diff_symbols.*)[0]) <= linenum) {
+    const linenum = row.line;
+    while (diff_symbols.len > 0 and diff_symbol_end((diff_symbols.*)[0]) <= linenum)
         diff_symbols.* = (diff_symbols.*)[1..];
-        if (diff_symbols.len == 0) return;
-    }
-
-    if ((diff_symbols.*)[0].line > linenum) return;
-
-    while ((diff_symbols.*)[0].line <= linenum) {
-        self.render_diff((diff_symbols.*)[0], pos, linenum, theme);
-        diff_symbols.* = (diff_symbols.*)[1..];
-        if (diff_symbols.len == 0) return;
+    for (diff_symbols.*) |sym| {
+        if (sym.line > linenum) break;
+        if (diff_symbol_end(sym) <= linenum) continue;
+        // a deletion is marked above the line after it
+        if (sym.kind == .delete and !row.first) continue;
+        self.render_diff(sym, pos, theme);
     }
 }
 
-inline fn render_diff(self: *Self, sym: Diff, pos: usize, linenum: usize, theme: *const Widget.Theme) void {
+inline fn render_diff(self: *Self, sym: Diff, pos: usize, theme: *const Widget.Theme) void {
     const hover = is_same_change(self.change_hover, sym);
     const char = switch (sym.kind) {
         .insert => if (hover) "▐" else "┃",
@@ -555,12 +532,9 @@ inline fn render_diff(self: *Self, sym: Diff, pos: usize, linenum: usize, theme:
         .delete => if (hover) "▀" else "▔",
     };
 
-    const end = diff_symbol_end(sym);
-    if (end <= linenum) return;
     const col = self.columns().diffs orelse return;
-    var rows = @min(end - linenum, self.view_rows() -| pos);
-    while (rows > 0) : (rows -= 1) {
-        self.plane.cursor_move_yx(@intCast(pos + rows - 1), @intCast(col));
+    {
+        self.plane.cursor_move_yx(@intCast(pos), @intCast(col));
         var cell = self.plane.cell_init();
         _ = self.plane.at_cursor_cell(&cell) catch return;
         cell.set_style_fg(switch (sym.kind) {
@@ -582,7 +556,15 @@ const code_action_icon = "󰌵";
 
 fn code_action_indicator_y(self: *const Self) ?usize {
     const row = self.editor.code_action_indicator_row() orelse return null;
-    return if (self.view_top <= row and row < self.view_top + self.view_rows()) row - self.view_top else null;
+    return self.line_y(row);
+}
+
+/// the gutter row of the first row of buffer line `line`, null where it is not shown
+fn line_y(self: *const Self, line: usize) ?usize {
+    // the rows of the text beside the gutter, from the row the gutter is
+    // drawn from while drawing
+    const rows = self.editor.layout_at(self.render_top orelse self.editor.top_row(), self.view_rows(), self.editor.view.cols).line_rows(line) orelse return null;
+    return rows.first;
 }
 
 fn render_code_action_indicator(self: *Self, theme: *const Widget.Theme) void {
@@ -597,8 +579,7 @@ fn render_code_action_indicator(self: *Self, theme: *const Widget.Theme) void {
 }
 
 fn render_diagnostic(self: *Self, diag: *const ed.Diagnostic, theme: *const Widget.Theme) void {
-    const row = diag.sel.begin.row;
-    if (!(self.view_top <= row and row < self.view_top + self.view_rows())) return;
+    const y = self.line_y(diag.sel.begin.row) orelse return;
     const style_ = switch (diag.get_severity()) {
         .Error => theme.editor_error,
         .Warning => theme.editor_warning,
@@ -611,7 +592,6 @@ fn render_diagnostic(self: *Self, diag: *const ed.Diagnostic, theme: *const Widg
         .Information => "",
         .Hint => "",
     };
-    const y = row - self.view_top;
     const col = self.columns().indicators orelse return;
     self.plane.cursor_move_yx(@intCast(y), @intCast(col));
     var cell = self.plane.cell_init();
@@ -638,8 +618,7 @@ fn primary_click(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
     self.focus_editor();
     if (self.is_code_action_indicator(coord)) return true;
     if (self.change_at(coord)) |_| return true;
-    var line = self.view_top + 1;
-    line += @intCast(self.editor_row(coord));
+    var line = self.editor.screen_to_buffer(self.editor_row(coord), 0).row + 1;
     if (line > self.lines) line = self.lines;
     try command.executeName("goto_line", .fmt(.{line}));
     try command.executeName("goto_column", .fmt(.{1}));
@@ -650,8 +629,16 @@ fn primary_click(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
 
 fn primary_drag(self: *Self, coord: MouseEvent.Coord) error{Exit}!bool {
     self.focus_editor();
-    try command.executeName("drag_to", command.fmt(.{ self.editor_row(coord) + 1, 0 }));
+    try command.executeName("drag_to", command.fmt(.{ self.next_line_row(self.editor_row(coord)), 0 }));
     return true;
+}
+
+/// The screen row the line after the line in screen row `y` begins at, to
+/// select whole lines: with wrapping the line can take more rows, and the
+/// next one can begin below the view
+fn next_line_row(self: *Self, y: i32) i32 {
+    const line = self.editor.screen_to_buffer(y, 0).row;
+    return @intCast(@as(i64, @intCast(self.editor.text_row_of_line(line + 1))) - @as(i64, @intCast(self.editor.top_row())));
 }
 
 const menu: Menu = .{ .items = &.{
@@ -680,7 +667,7 @@ fn change_at(self: *const Self, coord: MouseEvent.Coord) ?Diff {
     const cell = coord.to_cell(self.editor.terminal_smooth_geometry(self.scroll_layer.geometry(&self.plane)));
     const col = self.columns().diffs orelse return null;
     if (cell.row < 0 or cell.col != col) return null;
-    return self.editor.get_change_at(self.view_top + @as(usize, @intCast(cell.row)));
+    return self.editor.get_change_at(self.editor.screen_to_buffer(cell.row, 0).row);
 }
 
 pub fn submit_content(self: *Self, parent: ?Layer.Handle) void {
@@ -721,7 +708,11 @@ fn secondary_press(self: *Self, coord: MouseEvent.Coord, mods: MouseEvent.Modifi
     self.right_press = coord.to_cell(.{ .cell_width = self.plane.cell_x(), .cell_height = self.plane.cell_y() });
     self.right_dragged = false;
     const row = self.editor_row(coord);
-    self.editor.rectangle_anchor = if (row >= 0) .{ .row = self.view_top + @as(usize, @intCast(row)), .col = 0 } else null;
+    // with wrapping where the row pressed beside begins, which can continue the line
+    self.editor.rectangle_anchor = if (row >= 0) blk: {
+        const pos = self.editor.screen_to_buffer(row, 0);
+        break :blk .{ .row = pos.row, .col = if (self.editor.wrap_map() != null) pos.col else 0 };
+    } else null;
     self.editor.keep_rectangle_base(tui.mouse_actions(mods).alt_click) catch {};
     return true;
 }
@@ -766,7 +757,7 @@ fn apply_drag(ctx: *anyopaque, button: MouseEvent.Button, coord: MouseEvent.Coor
     };
     switch (button) {
         // whole lines, as primary_drag
-        .left => command.executeName("drag_to", command.fmt(.{ row + 1, 0 })) catch {},
+        .left => command.executeName("drag_to", command.fmt(.{ self.next_line_row(row), 0 })) catch {},
         else => {
             const geom = self.editor.content_geometry();
             const col = (if (tui.is_cursor_beam()) coord.to_cell_nearest_x(geom) else coord.to_cell(geom)).col;

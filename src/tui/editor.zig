@@ -49,6 +49,9 @@ const CodeActionIndicatorMode = @import("config").CodeActionIndicatorMode;
 const info_view = @import("info_view.zig");
 const link_dispatch = @import("link_dispatch.zig");
 const ScrollAnimation = @import("ScrollAnimation.zig");
+const TextLayout = @import("TextLayout.zig");
+const WrapMap = @import("WrapMap.zig");
+const wrap = Buffer.wrap;
 
 pub const Cursor = Buffer.Cursor;
 const lsp_types = @import("lsp_types");
@@ -279,6 +282,9 @@ pub const Editor = struct {
         /// where the text was last drawn, by the terminal or the GUI
         origin_x: i32,
         origin_y: i32,
+        /// changes when the lines wrap differently, which moves the text under
+        /// the mouse without scrolling
+        wrap_generation: usize,
     };
 
     pub fn scroll_position(self: *const Self) ScrollPosition {
@@ -288,6 +294,7 @@ pub const Editor = struct {
             .horizontal = self.hscroll_anim.pos.to_px(self.scroll_cell_w()),
             .origin_x = geometry.origin_x,
             .origin_y = geometry.origin_y,
+            .wrap_generation = if (self.wrap_map() != null) self.text_layouts.wrap_generation else 0,
         };
     }
 
@@ -317,8 +324,9 @@ pub const Editor = struct {
     selection_mode: SelectMode = .char,
     selection_drag_initial: ?Selection = null,
     /// where the right button was pressed, for rectangular selections, in rows
-    /// and columns of the buffer, the column may be beyond the end of the line
-    rectangle_anchor: ?struct { row: usize, col: usize } = null,
+    /// and columns of the buffer, the column may be beyond the end of the line;
+    /// with wrapping the rectangle is of screen rows, from screen column `x`
+    rectangle_anchor: ?struct { row: usize, col: usize, x: usize = 0 } = null,
     /// the number of cursors of the rectangular selection made by dragging the
     /// mouse, which the cursors are while there are still as many, 0 for none
     rectangle_cursels: usize = 0,
@@ -345,6 +353,14 @@ pub const Editor = struct {
     /// the index of the first part of every row in selection_spans
     selection_spans: std.ArrayList(SelectionSpan) = .empty,
     selection_span_rows: std.ArrayList(usize) = .empty,
+    /// the rows of the text, made again when the view changes, see layout()
+    text_layouts: *LayoutCache,
+    /// with wrapping, the column of line view.row the top row of the view
+    /// begins at: with view.row, where the view is in the text
+    top_col: usize = 0,
+    /// the wrap generation the scroll animations were last checked against,
+    /// see sync_scroll_to_wrap
+    scroll_wrap_generation: usize = 0,
     /// a rectangular selection was reported to the handlers, as no selection
     last_rectangle: bool = false,
     target_column: ?Cursor = null,
@@ -396,6 +412,8 @@ pub const Editor = struct {
     smooth_pos: i64 = 0,
     /// the buffer content drawn last while the terminal scrolls the view by pixels
     smooth_root: ?Buffer.Root = null,
+    /// and the wrap generation then: rows wrapped differently are as stale
+    smooth_wrap_generation: usize = 0,
 
     render_whitespace: WhitespaceMode,
     indent_size: usize,
@@ -412,6 +430,8 @@ pub const Editor = struct {
         primary: CurSel = CurSel.invalid(),
         view: View = View.invalid(),
         lines: usize = 0,
+        top_row: usize = 0,
+        text_rows: usize = 0,
         matches: usize = 0,
         cursels: usize = 0,
         dirty: bool = false,
@@ -831,7 +851,16 @@ pub const Editor = struct {
             try cbor.writeArrayHeader(writer, 0);
         }
         var view = self.view;
-        view.row = self.scroll_anim.dest().cell;
+        // where the view goes in the text, with wrapping its top row by the
+        // column it begins at, which is in no other way without wrapping
+        const dest = self.scroll_anim.dest().cell;
+        if (self.wrap_map()) |map| {
+            const at = map.line_of_row(dest);
+            view.row = at.line;
+            view.col = if (self.wrap_line_rows(at.line)) |rows| blk: {
+                break :blk rows[@min(at.row, rows.len - 1)].begin_col;
+            } else |_| 0;
+        } else view.row = dest;
         try view.write(writer);
 
         try write_cursels(writer, self.cursels.items);
@@ -960,6 +989,12 @@ pub const Editor = struct {
         const cols = self.view.cols;
         if (!try self.view.extract(&view_cbor))
             return error.RestoreView;
+        // with wrapping the column the top row begins at, see write_state
+        if (tui.config().wrap_lines) {
+            self.top_col = self.view.col;
+            self.view.col = 0;
+        }
+        self.scroll_wrap_generation = 0;
         self.scroll_anim.jump_to(.at(self.view.row));
         self.view.rows = rows;
         self.view.cols = cols;
@@ -1002,7 +1037,9 @@ pub const Editor = struct {
             .trim_trailing_whitespace_on_save = tui.config().trim_trailing_whitespace_on_save,
             .final_newline_on_save = tui.config().final_newline_on_save,
             .render_whitespace = tui.config().whitespace_mode,
+            .text_layouts = allocator.create(LayoutCache) catch @panic("OOM"),
         };
+        self.text_layouts.* = .{};
         self.add_default_symbol_triggers();
     }
 
@@ -1049,6 +1086,10 @@ pub const Editor = struct {
         if (self.buffer) |p| self.retire_buffer(p, meta.written());
         if (self.style_cache) |*cache| cache.deinit();
         if (self.file_path) |file_path| self.allocator.free(file_path);
+        // last: saving the state above still reads the rows of the lines
+        for (&self.text_layouts.slots) |*slot| slot.rows.deinit(self.allocator);
+        self.text_layouts.wrap.deinit(self.allocator);
+        self.allocator.destroy(self.text_layouts);
     }
 
     pub fn need_render(_: *Self) void {
@@ -1132,7 +1173,7 @@ pub const Editor = struct {
     pub fn terminal_smooth_geometry(self: *const Self, geom: MouseEvent.Geometry) MouseEvent.Geometry {
         const origin = tui.terminal_smooth_scroll_origin(@intFromPtr(self)) orelse return geom;
         var result = geom;
-        const row_px = @as(i64, @intCast(self.view.row)) * geom.cell_height;
+        const row_px = @as(i64, @intCast(self.top_row())) * geom.cell_height;
         result.origin_y += std.math.lossyCast(i32, origin + row_px);
         return result;
     }
@@ -1149,9 +1190,8 @@ pub const Editor = struct {
     pub fn update_scrollbar(self: *const Self, sb: *scrollbar_v) void {
         const cell_h = self.scroll_cell_h();
         if (cell_h <= 1) return;
-        const root = self.buf_root() catch return;
         const view_h: usize = if (self.view_px[1] > 0) self.view_px[1] else @as(usize, self.view.rows) * cell_h;
-        sb.set(@intCast(root.lines() * cell_h), @intCast(view_h), @intCast(@max(0, self.scroll_anim.pos.to_px(cell_h))));
+        sb.set(@intCast(self.text_row_count() * cell_h), @intCast(view_h), @intCast(@max(0, self.scroll_anim.pos.to_px(cell_h))));
     }
 
     fn scroll_cell_h(self: *const Self) u16 {
@@ -1165,8 +1205,10 @@ pub const Editor = struct {
     }
 
     fn sync_scroll_anims(self: *Self) void {
-        if (!self.scroll_anim.animating() and self.scroll_anim.pos.cell != self.view.row)
-            self.scroll_anim.jump_to(.at(self.view.row));
+        self.sync_scroll_to_wrap();
+        const top = self.top_row();
+        if (!self.scroll_anim.animating() and self.scroll_anim.pos.cell != top)
+            self.scroll_anim.jump_to(.at(top));
         if (!self.hscroll_anim.animating() and self.hscroll_anim.pos.cell != self.view.col)
             self.hscroll_anim.jump_to(.at(self.view.col));
     }
@@ -1178,6 +1220,7 @@ pub const Editor = struct {
 
     pub fn scroll_by_px_x(self: *Self, delta: f32) void {
         self.sync_scroll_anims();
+        if (self.wrap_map() != null) return;
         const cell_w = self.scroll_cell_w();
         const total = delta + self.hscroll_px_rest;
         const whole = @round(total);
@@ -1191,6 +1234,7 @@ pub const Editor = struct {
 
     fn glide_cols(self: *Self, direction: enum { left, right }, n: usize) void {
         self.sync_scroll_anims();
+        if (self.wrap_map() != null) return;
         var dest = self.view;
         dest.col = self.hscroll_anim.dest().cell;
         switch (direction) {
@@ -1203,8 +1247,8 @@ pub const Editor = struct {
 
     fn max_view_row(self: *Self) usize {
         const scroll_cursor_min_border_distance = Buffer.View.scroll_cursor_min_border_distance;
-        const root = self.buf_root() catch return 0;
-        return if (root.lines() <= scroll_cursor_min_border_distance) 0 else root.lines() - scroll_cursor_min_border_distance;
+        const rows = self.text_row_count();
+        return if (rows <= scroll_cursor_min_border_distance) 0 else rows - scroll_cursor_min_border_distance;
     }
 
     fn jump_to_px(self: *Self, px: i64) void {
@@ -1212,7 +1256,7 @@ pub const Editor = struct {
         const cell_h = self.scroll_cell_h();
         const max = ScrollAnimation.Pos.at(self.max_view_row()).to_px(cell_h);
         self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(std.math.clamp(px, 0, max), cell_h));
-        self.view.row = self.scroll_anim.pos.cell;
+        self.set_top_row(self.scroll_anim.pos.cell);
         tui.need_render(@src());
     }
 
@@ -1227,31 +1271,35 @@ pub const Editor = struct {
             self.smooth_top = null;
             return;
         }
+        self.sync_scroll_to_wrap();
         // continue from where the last frame showed the view, when it was shown
         // at a whole row instead of where it was requested
         const snap = tui.terminal_smooth_scroll_snap(@intFromPtr(self));
         if (snap != 0 and !self.scroll_anim.animating()) {
             const px = std.math.clamp(self.scroll_anim.pos.to_px(cell_h) + snap, 0, ScrollAnimation.Pos.at(self.max_view_row()).to_px(cell_h));
             self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(px, cell_h));
-            self.view.row = self.scroll_anim.pos.cell;
+            self.set_top_row(self.scroll_anim.pos.cell);
         }
         const pos = self.scroll_anim.pos;
         const root = self.buf_root() catch null;
         defer self.smooth_root = root;
+        const wrap_generation = if (self.wrap_map() != null) self.text_layouts.wrap_generation else 0;
+        defer self.smooth_wrap_generation = wrap_generation;
         if (!self.scroll_anim.animating() and self.edge_scroll == null and pos.offset > 0) {
             const nearest = @min(pos.cell + @intFromBool(pos.offset * 2 >= cell_h), self.max_view_row());
-            if (root != self.smooth_root) {
+            if (root != self.smooth_root or wrap_generation != self.smooth_wrap_generation) {
                 // at once, the text moves anyway
                 self.scroll_anim.jump_to(.at(nearest));
-                self.view.row = nearest;
+                self.set_top_row(nearest);
             } else if (tui.terminal_smooth_scroll_settle(@intFromPtr(self))) {
                 self.scroll_anim.glide_to(.at(nearest), tui.scroll_animation_timing());
                 tui.need_render(@src());
             }
         }
         const pos_now = self.scroll_anim.pos;
-        const row_px = @as(i64, @intCast(self.view.row)) * cell_h;
-        self.smooth_pos = if (pos_now.cell == self.view.row) row_px + pos_now.offset else row_px;
+        const top = self.top_row();
+        const row_px = @as(i64, @intCast(top)) * cell_h;
+        self.smooth_pos = if (pos_now.cell == top) row_px + pos_now.offset else row_px;
         self.smooth_top = tui.terminal_smooth_scroll_top(@intFromPtr(self), self.smooth_pos, cell_h);
     }
 
@@ -1283,7 +1331,7 @@ pub const Editor = struct {
             // from here on the steps move the view: what it was gliding to is dropped
             self.sync_scroll_anims();
             self.scroll_anim.jump_to(self.scroll_anim.pos);
-            self.view.row = self.scroll_anim.pos.cell;
+            self.set_top_row(self.scroll_anim.pos.cell);
             self.edge_scroll = .{ .last_us = now_us };
         }
         const edge = &self.edge_scroll.?;
@@ -1302,7 +1350,7 @@ pub const Editor = struct {
         edge.moving = if (rows < 0) px > 0 else px < max;
         if (!edge.moving) edge.rest_px = 0;
         self.scroll_anim.jump_to(ScrollAnimation.Pos.from_px(px, cell_h));
-        self.view.row = self.scroll_anim.pos.cell;
+        self.set_top_row(self.scroll_anim.pos.cell);
     }
 
     /// The row of the view at its top or bottom edge, where it is now
@@ -1323,9 +1371,11 @@ pub const Editor = struct {
         // the columns do not move with the rows
         const geom = self.content_geometry();
         const col = (if (tui.is_cursor_beam()) follow.coord.to_cell_nearest_x(geom) else follow.coord.to_cell(geom)).col;
-        const text_row = self.view.row + @as(usize, @intCast(row));
         // the view can be scrolled sideways meanwhile
-        const text_col = @as(i64, @intCast(self.view.col)) + col;
+        const pos = self.screen_to_buffer(row, col);
+        const text_row = pos.row;
+        // left of the text the overshoot counts
+        const text_col: i64 = if (col < 0) col else @intCast(pos.col);
         if (edge.applied) |applied| if (applied.row == text_row and applied.col == text_col) return;
         edge.applied = .{ .row = text_row, .col = text_col };
         self.drag_no_scroll = true;
@@ -1335,7 +1385,7 @@ pub const Editor = struct {
     }
 
     pub fn scroll_to_fraction(self: *Self, fraction: f64) void {
-        const lines = (self.buf_root() catch return).lines();
+        const lines = self.text_row_count();
         const max: f64 = @floatFromInt(ScrollAnimation.Pos.at(lines -| self.view.rows).to_px(self.scroll_cell_h()));
         self.jump_to_px(@intFromFloat(@round(std.math.clamp(fraction, 0, 1) * max)));
     }
@@ -1374,6 +1424,10 @@ pub const Editor = struct {
         if (self.buffer) |_| try self.close();
         self.focused_lines = null;
         self.buffer = new_buf;
+        // the roots of another buffer are gone with it
+        self.text_layouts.wrap_root = null;
+        self.text_layouts.pending_anchor = null;
+        self.top_col = 0;
         try self.buffer_manager.add_listener(new_buf, self.buffer_listener());
         const file_type = file_type_ orelse new_buf.file_type_name;
         const buffer_meta = if (self.buffer) |buffer| buffer.get_meta() else null;
@@ -1631,6 +1685,8 @@ pub const Editor = struct {
         self.buffer_manager.remove_listener(buffer, self.buffer_listener());
         self.cancel_all_selections();
         self.buffer = null;
+        self.text_layouts.wrap_root = null;
+        self.text_layouts.pending_anchor = null;
         self.syntax_job = null;
         self.plane.erase();
         self.plane.home();
@@ -1644,6 +1700,8 @@ pub const Editor = struct {
         if (self.buffer) |b_mut| self.retire_buffer(b_mut, meta.written());
         self.cancel_all_selections();
         self.buffer = null;
+        self.text_layouts.wrap_root = null;
+        self.text_layouts.pending_anchor = null;
         self.syntax_job = null;
         self.plane.erase();
         self.plane.home();
@@ -1775,15 +1833,22 @@ pub const Editor = struct {
     }
 
     pub fn get_primary_abs(self: *const Self) ?Cursor {
-        return self.get_cursor_abs(self.get_primary().cursor);
+        const pos = self.get_primary_scr() orelse return null;
+        const y, const x = self.plane.rel_yx_to_abs(@intCast(pos.row), @intCast(pos.col));
+        return .{ .row = @intCast(y), .col = @intCast(x) };
     }
 
     pub fn get_cursor_scr(self: *const Self, cursor: Cursor) ?Cursor {
         return self.screen_cursor(&cursor);
     }
 
+    /// Where the primary cursor is in the full rows of the view, at the end
+    /// of the row before for at_row_end
     pub fn get_primary_scr(self: *const Self) ?Cursor {
-        return self.get_cursor_scr(self.get_primary().cursor);
+        const primary = self.get_primary();
+        if (!self.at_row_end(primary)) return self.get_cursor_scr(primary.cursor);
+        const pos = self.drawn_cursel(primary) orelse return null;
+        return if (pos.row < self.view.rows and pos.col < self.view.cols) pos else null;
     }
 
     fn store_undo_meta(self: *Self, allocator: Allocator) ![]u8 {
@@ -1966,12 +2031,18 @@ pub const Editor = struct {
     pub fn render(self: *Self, theme: *const Widget.Theme, focused: bool, now: std.Io.Timestamp) bool {
         const frame = tracy.initZone(@src(), .{ .name = "editor render" });
         defer frame.deinit();
+        // the rows of the lines changed with the text or the width
+        self.sync_scroll_to_wrap();
         const widget_plane = self.plane;
         defer self.plane = widget_plane;
         // the terminal decides which row is in the first row of a smooth scroll region
         const view_row = self.view.row;
-        defer self.view.row = view_row;
-        if (self.smooth_top) |top| self.view.row = top;
+        const top_col = self.top_col;
+        defer {
+            self.view.row = view_row;
+            self.top_col = top_col;
+        }
+        if (self.smooth_top) |top| self.set_top_row(top);
         if (self.scroll_layer) |*sl| {
             sl.prepare(&widget_plane, widget_plane.dim_y() + @intFromBool(self.scroll_offset() > 0), widget_plane.dim_x() + @intFromBool(self.hscroll_anim.pos.offset > 0));
             self.plane = sl.plane;
@@ -2034,19 +2105,33 @@ pub const Editor = struct {
             hl_row: ?usize,
             leading: bool = true,
             cell_map: CellMap,
+            layout: *const TextLayout,
+            /// the bytes of the first line before its first row shown, which
+            /// begins at column `skip_col`, with wrapping
+            skip_bytes: usize = 0,
+            skip_col: usize = 0,
 
             fn walker(ctx_: *anyopaque, leaf: *const Buffer.Leaf, _: Buffer.Metrics) Buffer.Walker {
                 const ctx = @as(*@This(), @ptrCast(@alignCast(ctx_)));
                 const self_ = ctx.self;
-                const view = self_.view;
                 const n = &self_.plane;
 
-                if (ctx.buf_row > view.row + self_.draw_rows())
+                if (ctx.y >= self_.draw_rows())
                     return Buffer.Walker.stop;
 
+                // a long line is drawn from its first row shown, not its beginning
+                var skip: usize = 0;
+                if (ctx.skip_bytes > 0) {
+                    skip = @min(ctx.skip_bytes, leaf.buf.len);
+                    ctx.skip_bytes -= skip;
+                    if (ctx.skip_bytes > 0 and !leaf.eol) return Buffer.Walker.keep_walking;
+                    ctx.skip_bytes = 0;
+                    ctx.buf_col = ctx.skip_col;
+                }
+                const leaf_buf = leaf.buf[skip..];
                 const bufsize = 4095;
                 var bufstatic: [bufsize:0]u8 = undefined;
-                const len = leaf.buf.len;
+                const len = leaf_buf.len;
                 var chunk_alloc: ?[:0]u8 = null;
                 var chunk: [:0]u8 = if (len > bufsize) ret: {
                     const ptr = self_.allocator.allocSentinel(u8, len, 0) catch |e| return Buffer.Walker{ .err = e };
@@ -2055,12 +2140,23 @@ pub const Editor = struct {
                 } else &bufstatic;
                 defer if (chunk_alloc) |p| self_.allocator.free(p);
 
-                @memcpy(chunk[0..leaf.buf.len], leaf.buf);
-                chunk[leaf.buf.len] = 0;
-                chunk.len = leaf.buf.len;
+                @memcpy(chunk[0..leaf_buf.len], leaf_buf);
+                chunk[leaf_buf.len] = 0;
+                chunk.len = leaf_buf.len;
 
                 while (chunk.len > 0) {
-                    if (ctx.buf_col >= view.col + self_.draw_cols())
+                    const rows = ctx.layout.rows.items;
+                    if (ctx.y >= rows.len) return Buffer.Walker.stop;
+                    var row = rows[ctx.y];
+                    // the rest of the line is on the next row
+                    if (!row.last and ctx.buf_col >= row.end_col) {
+                        ctx.y += 1;
+                        if (ctx.y >= rows.len or ctx.y >= self_.draw_rows()) return Buffer.Walker.stop;
+                        row = rows[ctx.y];
+                        ctx.x = row.x;
+                        n.cursor_move_yx(@intCast(ctx.y), @intCast(ctx.x));
+                    }
+                    if (row.last and ctx.buf_col >= row.begin_col + (self_.draw_cols() -| row.x))
                         break;
                     var cell = n.cell_init();
                     const c = &cell;
@@ -2093,13 +2189,13 @@ pub const Editor = struct {
                     self_.render_selections(ctx.theme, c);
 
                     var advance = colcount;
-                    if (ctx.buf_col < view.col) {
-                        advance = if (ctx.buf_col + advance >= view.col)
-                            ctx.buf_col + advance - view.col
+                    if (ctx.buf_col < row.begin_col) {
+                        advance = if (ctx.buf_col + advance >= row.begin_col)
+                            ctx.buf_col + advance - row.begin_col
                         else
                             0;
                     }
-                    if (ctx.buf_col >= view.col) {
+                    if (ctx.buf_col >= row.begin_col) {
                         _ = n.putc(c) catch {};
                         ctx.cell_map.set_yx(ctx.y, ctx.x, .{ .cell_type = cell_map_val });
                         if (cell_map_val == .tab) cell_map_val = .extension;
@@ -2129,7 +2225,17 @@ pub const Editor = struct {
                 }
 
                 if (leaf.eol) {
-                    if (ctx.buf_col >= view.col) {
+                    // the rows of the line not reached by its text, as the row
+                    // after whitespace past the edge, which the end of line is on
+                    const rows = ctx.layout.rows.items;
+                    while (ctx.y < rows.len and !rows[ctx.y].last) {
+                        ctx.y += 1;
+                        if (ctx.y >= rows.len or ctx.y >= self_.draw_rows()) return Buffer.Walker.stop;
+                        ctx.x = rows[ctx.y].x;
+                        n.cursor_move_yx(@intCast(ctx.y), @intCast(ctx.x));
+                    }
+                    const begin_col = if (ctx.y < ctx.layout.rows.items.len) ctx.layout.rows.items[ctx.y].begin_col else 0;
+                    if (ctx.buf_col >= begin_col) {
                         const vcs_changed = is_vcs_changed_row(ctx.vcs_changes, &ctx.vcs_change_idx, ctx.buf_row);
                         var c = ctx.self.render_eol(n);
                         self_.render_focused_line_cell(ctx.buf_row, &c);
@@ -2150,7 +2256,7 @@ pub const Editor = struct {
                     ctx.buf_row += 1;
                     ctx.buf_col = 0;
                     ctx.y += 1;
-                    ctx.x = 0;
+                    ctx.x = if (ctx.y < ctx.layout.rows.items.len) ctx.layout.rows.items[ctx.y].x else 0;
                     ctx.leading = true;
                     if (ctx.y >= self_.draw_rows()) return Buffer.Walker.stop;
                     n.cursor_move_yx(@intCast(ctx.y), @intCast(ctx.x));
@@ -2171,9 +2277,11 @@ pub const Editor = struct {
             self.selection_spans.clearRetainingCapacity();
             self.selection_span_rows.clearRetainingCapacity();
         };
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
         var ctx_: ctx = .{
             .self = self,
-            .buf_row = self.view.row,
+            .buf_row = if (text_layout.rows.items.len > 0) text_layout.rows.items[0].line else self.view.row,
+            .layout = text_layout,
             .theme = theme,
             .hl_row = hl_row,
             .cell_map = CellMap.init(self.allocator, self.draw_rows(), self.draw_cols()) catch @panic("OOM"),
@@ -2193,7 +2301,14 @@ pub const Editor = struct {
                 self.render_line_highlight(row, theme) catch {};
             self.render_vcs_changed_lines(theme);
             self.plane.home();
-            _ = root.walk_from_line_begin_const(self.view.row, ctx.walker, &ctx_, self.metrics) catch {};
+            if (text_layout.rows.items.len > 0) {
+                const first = text_layout.rows.items[0];
+                ctx_.x = first.x;
+                ctx_.skip_bytes = first.begin_byte;
+                ctx_.skip_col = first.begin_col;
+                self.plane.cursor_move_yx(0, @intCast(first.x));
+                _ = root.walk_from_line_begin_const(first.line, ctx.walker, &ctx_, self.metrics) catch {};
+            }
         }
         switch (self.render_syntax(theme, cache, root) catch .plain) {
             .with_diffs => self.render_diff_words(theme, root) catch {},
@@ -2219,16 +2334,45 @@ pub const Editor = struct {
         defer frame.deinit();
         self.plane.clear_multi_cursors(self.allocator);
         for (self.cursels.items[0 .. self.cursels.items.len - 1]) |*cursel_| if (cursel_.*) |*cursel| {
-            const cursor = cursel.cursor;
-            try self.render_cursor_secondary(&cursor, cell_map);
+            try self.render_cursor_secondary(cursel, cell_map);
         };
-        try self.render_cursor_primary(&self.get_primary().cursor, cell_map, focused);
+        try self.render_cursor_primary(self.get_primary(), cell_map, focused);
     }
 
-    fn render_cursor_primary(self: *Self, cursor: *const Cursor, cell_map: CellMap, focused_: bool) !void {
+    /// The cursor of `cursel` is at the end of a screen row it was moved to
+    /// with a selection, which is where the next row begins: shown there
+    fn at_row_end(self: *const Self, cursel: *const CurSel) bool {
+        const sx = cursel.screen_x orelse return false;
+        if (!sx.row_end or sx.row != cursel.cursor.row or sx.col != cursel.cursor.col) return false;
+        if (self.wrap_map() == null) return false;
+        // kept for the text before an edit
+        if (sx.root != @intFromPtr(self.buf_root() catch return false)) return false;
+        const rows = self.wrap_line_rows(cursel.cursor.row) catch return false;
+        const k = wrap.row_of_col(rows, cursel.cursor.col);
+        return k > 0 and rows[k].begin_col == cursel.cursor.col;
+    }
+
+    /// Where the cursor of `cursel` is drawn, as drawn_cursor, at the end of
+    /// the row before for at_row_end
+    fn drawn_cursel(self: *const Self, cursel: *const CurSel) ?Cursor {
+        if (!self.at_row_end(cursel)) return self.drawn_cursor(&cursel.cursor);
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        // the row that ends where the cursor is, shown or not after it
+        const range = text_layout.line_rows(cursel.cursor.row) orelse return null;
+        for (text_layout.rows.items[range.first..range.end], range.first..) |row, y| {
+            if (row.last or row.end_col != cursel.cursor.col) continue;
+            // whitespace past the edge can fill the column kept for the
+            // cursor: on the last cell then
+            const x = @min(row.x + (cursel.cursor.col - row.begin_col), self.draw_cols() -| 1);
+            return .{ .row = y, .col = x };
+        }
+        return null;
+    }
+
+    fn render_cursor_primary(self: *Self, cursel: *const CurSel, cell_map: CellMap, focused_: bool) !void {
         const focused = focused_ or self.cursor_focus_override;
         const shape: @import("renderer").CursorShape = if (focused) tui.get_cursor_shape() else .unfocused;
-        const screen_pos = self.drawn_cursor(cursor);
+        const screen_pos = self.drawn_cursel(cursel);
         if (screen_pos) |pos| set_cell_map_cursor(cell_map, pos.row, pos.col);
 
         if (screen_pos) |pos|
@@ -2237,8 +2381,8 @@ pub const Editor = struct {
             self.hide_term_cursor(shape);
     }
 
-    fn render_cursor_secondary(self: *Self, cursor: *const Cursor, cell_map: CellMap) !void {
-        const pos = self.drawn_cursor(cursor) orelse return;
+    fn render_cursor_secondary(self: *Self, cursel: *const CurSel, cell_map: CellMap) !void {
+        const pos = self.drawn_cursel(cursel) orelse return;
         set_cell_map_cursor(cell_map, pos.row, pos.col);
         self.render_term_cursor_secondary(pos);
     }
@@ -2312,16 +2456,17 @@ pub const Editor = struct {
     }
 
     fn render_focused_lines(self: *Self) void {
-        const lines = self.focused_lines orelse return;
-        const first = @max(lines.first, self.view.row);
-        const last = @min(lines.last + 1, self.view.row + self.draw_rows());
-        for (first..@max(first, last)) |row| for (0..self.draw_cols()) |x| {
-            self.plane.cursor_move_yx(@intCast(row - self.view.row), @intCast(x));
-            var cell = self.plane.cell_init();
-            _ = self.plane.at_cursor_cell(&cell) catch return;
-            self.render_focused_line_cell(row, &cell);
-            _ = self.plane.putc(&cell) catch {};
-        };
+        if (self.focused_lines == null) return;
+        for (self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).rows.items, 0..) |row, y| {
+            if (!self.is_focused_line(row.line)) continue;
+            for (0..self.draw_cols()) |x| {
+                self.plane.cursor_move_yx(@intCast(y), @intCast(x));
+                var cell = self.plane.cell_init();
+                _ = self.plane.at_cursor_cell(&cell) catch return;
+                self.render_focused_line_cell(row.line, &cell);
+                _ = self.plane.putc(&cell) catch {};
+            }
+        }
     }
 
     inline fn render_focused_line_cell(self: *const Self, row: usize, cell: *Cell) void {
@@ -2334,24 +2479,23 @@ pub const Editor = struct {
     }
 
     fn render_line_highlight(self: *Self, pc_row: usize, theme: *const Widget.Theme) !void {
-        if (!self.is_row_drawn(pc_row)) return;
-        const row = pc_row - self.view.row;
-        for (0..self.draw_cols()) |i| {
-            self.plane.cursor_move_yx(@intCast(row), @intCast(i));
+        const rows = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).line_rows(pc_row) orelse return;
+        for (rows.first..rows.end) |y| for (0..self.draw_cols()) |i| {
+            self.plane.cursor_move_yx(@intCast(y), @intCast(i));
             var cell = self.plane.cell_init();
             _ = self.plane.at_cursor_cell(&cell) catch return;
             self.render_line_highlight_cell(theme, &cell);
             _ = self.plane.putc(&cell) catch {};
-        }
+        };
     }
 
     fn render_vcs_changed_lines(self: *Self, theme: *const Widget.Theme) void {
         const changes = self.vcs_changes();
         var idx: usize = 0;
-        for (self.view.row..self.view.row + self.draw_rows()) |row| {
-            if (!is_vcs_changed_row(changes, &idx, row)) continue;
+        for (self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).rows.items, 0..) |row, y| {
+            if (!is_vcs_changed_row(changes, &idx, row.line)) continue;
             for (0..self.draw_cols()) |x| {
-                self.plane.cursor_move_yx(@intCast(row - self.view.row), @intCast(x));
+                self.plane.cursor_move_yx(@intCast(y), @intCast(x));
                 var cell = self.plane.cell_init();
                 _ = self.plane.at_cursor_cell(&cell) catch return;
                 self.render_vcs_changed_line_cell(theme, &cell);
@@ -2402,13 +2546,11 @@ pub const Editor = struct {
         for (self.word_deletions.items) |deletion_| {
             const deletion = deletion_ orelse continue;
             const row = deletion.match.begin.row;
-            if (!self.is_row_drawn(row)) continue;
             const begin = deletion.match.begin.col;
             for (begin..begin + deletion.width) |col| {
-                if (col < self.view.col) continue;
-                const x = col - self.view.col;
-                if (x >= self.draw_cols()) break;
-                self.plane.cursor_move_yx(@intCast(row - self.view.row), @intCast(x));
+                const pos = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).to_screen(row, col) orelse continue;
+                if (pos.x >= self.draw_cols()) continue;
+                self.plane.cursor_move_yx(@intCast(pos.y), @intCast(pos.x));
                 var cell = self.plane.cell_init();
                 _ = self.plane.at_cursor_cell(&cell) catch return;
                 cell.set_underline(color);
@@ -2455,18 +2597,21 @@ pub const Editor = struct {
         try self.selection_span_rows.appendNTimes(self.allocator, 0, rows + 1);
         var spans: std.ArrayList(SelectionSpan) = .empty;
         defer spans.deinit(self.allocator);
-        const first_row = self.view.row;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        const text_rows = text_layout.rows.items[0..@min(rows, text_layout.rows.items.len)];
         for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
             var sel = cursel.selection orelse continue;
             sel.normalize();
-            if (sel.end.row < first_row or sel.begin.row >= first_row + rows) continue;
-            for (@max(sel.begin.row, first_row)..@min(sel.end.row, first_row + rows - 1) + 1) |row| {
+            const first = @min(text_rows.len, std.sort.lowerBound(TextLayout.Row, text_layout.rows.items, sel.begin.row, TextLayout.order_line));
+            for (text_rows[first..], first..) |text_row, y| {
+                const row = text_row.line;
+                if (row > sel.end.row) break;
                 try spans.append(self.allocator, .{
-                    .y = row - first_row,
+                    .y = y,
                     .begin_col = if (sel.begin.row < row) 0 else sel.begin.col,
                     .end_col = if (row < sel.end.row) std.math.maxInt(u32) else sel.end.col,
                 });
-                self.selection_span_rows.items[row - first_row + 1] += 1;
+                self.selection_span_rows.items[y + 1] += 1;
             }
         };
         // ordered by row: the counts become the index of the first part of each row
@@ -2487,7 +2632,7 @@ pub const Editor = struct {
         if (y < 0 or x < 0) return;
         const row: usize = @intCast(y);
         if (row + 1 >= self.selection_span_rows.items.len) return;
-        const col = self.view.col + @as(usize, @intCast(x));
+        const col = (self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).to_buffer(row, @intCast(x)) orelse return).col;
         const rows = self.selection_span_rows.items;
         for (self.selection_spans.items[rows[row]..rows[row + 1]]) |span| {
             if (span.begin_col <= col and col < span.end_col)
@@ -2497,13 +2642,11 @@ pub const Editor = struct {
 
     fn render_file_link_highlight(self: *Self, theme: *const Widget.Theme) void {
         const match = self.file_link_highlight orelse return;
-        const pos = self.drawn_cursor(&match.begin) orelse return;
-        self.plane.cursor_move_yx(@intCast(pos.row), @intCast(pos.col));
-        var col = pos.col;
-        while (col < match.end.col) : (col += 1) {
-            self.plane.cursor_move_yx(@intCast(pos.row), @intCast(col));
+        var spans: TextLayout.SpanIterator = .{ .layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()), .begin = match.begin, .end = match.end };
+        while (spans.next()) |span| for (span.x_begin..span.x_end) |x| {
+            self.plane.cursor_move_yx(@intCast(span.y), @intCast(x));
             self.render_file_link_highlight_cell(theme.editor_cursor_secondary);
-        }
+        };
     }
 
     inline fn render_file_link_highlight_cell(self: *Self, style: Widget.Theme.Style) void {
@@ -2526,7 +2669,6 @@ pub const Editor = struct {
 
     fn render_diagnostic(self: *Self, diag: *const Diagnostic, theme: *const Widget.Theme, hl_row: ?usize, cell_map: CellMap) void {
         const screen_width = self.view.cols;
-        const pos = self.drawn_cursor(&diag.sel.begin) orelse return;
         var style = switch (diag.get_severity()) {
             .Error => theme.editor_error,
             .Warning => theme.editor_warning,
@@ -2537,21 +2679,29 @@ pub const Editor = struct {
             style = .{ .fg = style.fg, .bg = theme.editor_line_highlight.bg };
         };
 
-        self.plane.cursor_move_yx(@intCast(pos.row), @intCast(pos.col));
-        self.render_diagnostic_cell(style);
+        // the beginning, and the rest on the rows shown when it is on one line,
+        // as with wrapping where its beginning can be on a row scrolled away
+        if (self.drawn_cursor(&diag.sel.begin)) |pos| {
+            self.plane.cursor_move_yx(@intCast(pos.row), @intCast(pos.col));
+            self.render_diagnostic_cell(style);
+        }
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
         if (diag.sel.begin.row == diag.sel.end.row) {
-            var col = pos.col;
-            while (col < diag.sel.end.col) : (col += 1) {
-                self.plane.cursor_move_yx(@intCast(pos.row), @intCast(col));
+            var spans: TextLayout.SpanIterator = .{ .layout = text_layout, .begin = diag.sel.begin, .end = diag.sel.end };
+            while (spans.next()) |span| for (span.x_begin..span.x_end) |x| {
+                self.plane.cursor_move_yx(@intCast(span.y), @intCast(x));
                 self.render_diagnostic_cell(style);
-            }
+            };
         }
         if (!tui.config().inline_diagnostics.show_text()) return;
+        // after the text, on the last row of the line when it is shown
+        const y = (text_layout.line_rows(diag.sel.begin.row) orelse return).end - 1;
+        if (!text_layout.rows.items[y].last) return;
         var space_begin = screen_width;
         while (space_begin > 0) : (space_begin -= 1)
-            if (cell_map.get_yx(pos.row, space_begin).cell_type != .empty) break;
+            if (cell_map.get_yx(y, space_begin).cell_type != .empty) break;
         if (screen_width > min_diagnostic_view_len and space_begin < screen_width - min_diagnostic_view_len)
-            self.render_diagnostic_message(diag.message, pos.row, screen_width - space_begin - 1, style);
+            self.render_diagnostic_message(diag.message, y, screen_width - space_begin - 1, style);
     }
 
     fn render_diagnostic_message(self: *Self, message_: []const u8, y: usize, max_space: usize, style: Widget.Theme.Style) void {
@@ -2609,8 +2759,12 @@ pub const Editor = struct {
 
     fn render_blame(self: *Self, theme: *const Widget.Theme, hl_row: ?usize, cell_map: CellMap, now: std.Io.Timestamp) !void {
         const cursor = self.get_primary().cursor;
-        const pos = self.drawn_cursor(&cursor) orelse return;
+        _ = self.drawn_cursor(&cursor) orelse return;
         const commit = self.get_vcs_blame(cursor.row) orelse return;
+        // after the text, on the last row of the line when it is shown
+        const blame_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        const pos: Cursor = .{ .row = (blame_layout.line_rows(cursor.row) orelse return).end - 1 };
+        if (!blame_layout.rows.items[pos.row].last) return;
 
         const screen_width = self.view.cols;
         var space_begin = screen_width;
@@ -2727,16 +2881,14 @@ pub const Editor = struct {
             theme: *const Widget.Theme,
             cache: *StyleCache,
             root: Buffer.Root,
+            layout: *const TextLayout,
             pos_cache: PosToWidthCache,
             rank: []i64,
             diff_lines: bool = false,
             fn cb(ctx: *@This(), range: syntax.Range, scope: []const u8, _: u32, idx: usize, priority: i32, pattern_index: u32, _: *const syntax.Node) error{Stop}!void {
-                var sel = ctx.pos_cache.from_pos(range, ctx.root, ctx.self.metrics);
+                const sel = ctx.pos_cache.from_pos(range, ctx.root, ctx.self.metrics);
 
                 if (idx > 0) return;
-
-                ctx.clamp_to_view(&sel.begin);
-                ctx.clamp_to_view(&sel.end);
 
                 if (diff_line_kind(range, scope)) |kind| {
                     ctx.diff_lines = true;
@@ -2752,26 +2904,22 @@ pub const Editor = struct {
                 // nvim style ranking
                 const rank: i64 = (@as(i64, priority) << 32) | @as(i64, pattern_index);
 
-                for (sel.begin.row..sel.end.row + 1) |row| {
-                    const begin_col = if (row == sel.begin.row) sel.begin.col else ctx.self.view.col;
-                    const end_col = if (row == sel.end.row) sel.end.col else ctx.self.view.col + ctx.self.draw_cols();
-                    const y = row - ctx.self.view.row;
-                    const x = begin_col - ctx.self.view.col;
-                    const end_x = end_col - ctx.self.view.col;
-                    if (y >= ctx.self.draw_rows()) continue;
-                    for (x..end_x) |x_| {
-                        if (x_ >= ctx.self.draw_cols()) break;
-                        const i = y * ctx.self.draw_cols() + x_;
+                var spans: TextLayout.SpanIterator = .{ .layout = ctx.layout, .begin = sel.begin, .end = sel.end };
+                while (spans.next()) |span| {
+                    if (span.y >= ctx.self.draw_rows()) break;
+                    for (span.x_begin..@min(span.x_end, ctx.self.draw_cols())) |x_| {
+                        const i = span.y * ctx.self.draw_cols() + x_;
                         if (rank < ctx.rank[i]) continue;
                         ctx.rank[i] = rank;
-                        try ctx.render_cell(y, x_, style);
+                        try ctx.render_cell(span.y, x_, style);
                     }
                 }
             }
             fn render_line_bg(ctx: *@This(), sel: Selection, style: Widget.Theme.Style) !void {
-                for (sel.begin.row..sel.end.row + 1) |row| {
-                    if (!ctx.self.is_row_drawn(row)) continue;
-                    const y = row - ctx.self.view.row;
+                const rows = ctx.layout.rows.items;
+                const first = std.sort.lowerBound(TextLayout.Row, rows, sel.begin.row, TextLayout.order_line);
+                for (rows[first..], first..) |row, y| {
+                    if (row.line > sel.end.row) break;
                     for (0..ctx.self.draw_cols()) |x| {
                         ctx.self.plane.cursor_move_yx(@intCast(y), @intCast(x));
                         var cell = ctx.self.plane.cell_init();
@@ -2788,36 +2936,27 @@ pub const Editor = struct {
                 cell.set_style(style);
                 _ = ctx.self.plane.putc(&cell) catch {};
             }
-            fn clamp_to_view(ctx: *const @This(), cursor: *Cursor) void {
-                const row_off: u32 = @intCast(ctx.self.view.row);
-                const col_off: u32 = @intCast(ctx.self.view.col);
-                if (cursor.row < row_off) {
-                    cursor.row = row_off;
-                    cursor.col = col_off;
-                }
-                if (cursor.row >= row_off + ctx.self.draw_rows()) {
-                    cursor.row = @intCast(row_off + ctx.self.draw_rows());
-                    cursor.col = @intCast(col_off + ctx.self.draw_cols());
-                }
-                cursor.col = std.math.clamp(cursor.col, col_off, col_off + @as(u32, @intCast(ctx.self.draw_cols())));
-            }
         };
         const rank = try self.allocator.alloc(i64, self.draw_rows() * self.draw_cols());
         @memset(rank, std.math.minInt(i64));
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
         var ctx: Ctx = .{
             .self = self,
             .theme = theme,
             .cache = cache,
             .root = root,
+            .layout = text_layout,
             .pos_cache = try PosToWidthCache.init(self.allocator),
             .rank = rank,
         };
 
         defer ctx.pos_cache.deinit();
         defer self.allocator.free(rank);
+        if (text_layout.rows.items.len == 0) return .plain;
+        const first_line = text_layout.rows.items[0].line;
         const range: syntax.Range = .{
-            .start_point = .{ .row = @intCast(self.view.row), .column = 0 },
-            .end_point = .{ .row = @intCast(self.view.row + self.draw_rows()), .column = 0 },
+            .start_point = .{ .row = @intCast(first_line), .column = 0 },
+            .end_point = .{ .row = @intCast(text_layout.end_line()), .column = 0 },
             .start_byte = 0,
             .end_byte = 0,
         };
@@ -2828,8 +2967,11 @@ pub const Editor = struct {
     const diff_words_scan_rows = 64;
 
     fn render_diff_words(self: *Self, theme: *const Widget.Theme, root: Buffer.Root) !void {
-        const first_row = self.view.row -| diff_words_scan_rows;
-        const end_row = @min(self.view.row + self.draw_rows() + diff_words_scan_rows, root.lines());
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (text_layout.rows.items.len == 0) return;
+        const first_line = text_layout.rows.items[0].line;
+        const first_row = first_line -| diff_words_scan_rows;
+        const end_row = @min(text_layout.end_line() + diff_words_scan_rows, root.lines());
         if (end_row <= first_row) return;
         const lines = try self.allocator.alloc(?DiffLine, end_row - first_row);
         defer self.allocator.free(lines);
@@ -2854,7 +2996,8 @@ pub const Editor = struct {
     }
 
     fn render_diff_word_pair(self: *Self, theme: *const Widget.Theme, root: Buffer.Root, src_row: usize, dst_row: usize) !void {
-        if (!self.is_row_drawn(src_row) and !self.is_row_drawn(dst_row)) return;
+        const shown = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (shown.line_rows(src_row) == null and shown.line_rows(dst_row) == null) return;
         var src: std.Io.Writer.Allocating = .init(self.allocator);
         defer src.deinit();
         try root.get_line(src_row, &src.writer, self.metrics);
@@ -2871,26 +3014,27 @@ pub const Editor = struct {
     }
 
     fn render_text_bg(self: *Self, root: Buffer.Root, row: usize, begin: usize, end: usize, style: Widget.Theme.Style) void {
-        if (!self.is_row_drawn(row)) return;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (text_layout.line_rows(row) == null) return;
         const begin_col = root.pos_to_width(row, begin, self.metrics) catch return;
         const end_col = root.pos_to_width(row, end, self.metrics) catch return;
-        const y = row - self.view.row;
-        for (begin_col..end_col) |col| {
-            if (col < self.view.col) continue;
-            const x = col - self.view.col;
-            if (x >= self.draw_cols()) break;
-            self.plane.cursor_move_yx(@intCast(y), @intCast(x));
+        var spans: TextLayout.SpanIterator = .{ .layout = text_layout, .begin = .{ .row = row, .col = begin_col }, .end = .{ .row = row, .col = end_col } };
+        while (spans.next()) |span| for (span.x_begin..span.x_end) |x| {
+            self.plane.cursor_move_yx(@intCast(span.y), @intCast(x));
             var cell = self.plane.cell_init();
             _ = self.plane.at_cursor_cell(&cell) catch return;
             cell.set_style_bg(style);
             _ = self.plane.putc(&cell) catch {};
-        }
+        };
     }
 
     /// The column of the first character of the line above the view, which is
     /// the end of its leading whitespace, at most max_col, 0 for the first line
     fn indent_above_view(self: *const Self, max_col: usize) usize {
-        if (self.view.row == 0) return 0;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (text_layout.rows.items.len == 0) return 0;
+        const top = text_layout.rows.items[0].line;
+        if (top == 0) return 0;
         const root = self.buf_root() catch return 0;
         const Ctx = struct {
             col: usize = 0,
@@ -2903,12 +3047,13 @@ pub const Editor = struct {
             }
         };
         var ctx: Ctx = .{ .max_col = max_col };
-        root.walk_egc_forward(self.view.row - 1, Ctx.walker, &ctx, self.metrics) catch {};
+        root.walk_egc_forward(top - 1, Ctx.walker, &ctx, self.metrics) catch {};
         return @min(ctx.col, max_col);
     }
 
     fn render_whitespace_map(self: *Self, theme: *const Widget.Theme, cell_map: CellMap) !void {
         const col_offset = self.view.col;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
         const char = whitespace.char;
         const frame = tracy.initZone(@src(), .{ .name = "editor whitespace map" });
         defer frame.deinit();
@@ -2960,7 +3105,7 @@ pub const Editor = struct {
                 _ = self.plane.at_cursor_cell(&cell) catch return;
                 switch (self.render_whitespace) {
                     .indent => {
-                        const col = x + col_offset;
+                        const col = if (y < text_layout.rows.items.len) text_layout.rows.items[y].begin_col + (x -| text_layout.rows.items[y].x) else x + col_offset;
                         const is_indent_col = col % self.indent_size == 0;
                         if (leading and is_indent_col)
                             cell.cell.char.grapheme = char.indent;
@@ -3108,8 +3253,9 @@ pub const Editor = struct {
         const y: u32 = if (y_ < 0) return false else @intCast(y_);
         const x: u32 = if (x_ < 0) return false else @intCast(x_);
         const sel = sel_;
-        const row = self.view.row + y;
-        const col = self.view.col + x;
+        const pos = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).to_buffer(y, x) orelse return false;
+        const row = pos.row;
+        const col = pos.col;
         const b_col: usize = if (sel.begin.row < row) 0 else sel.begin.col;
         const e_col: usize = if (row < sel.end.row) std.math.maxInt(u32) else sel.end.col;
         return sel.begin.row <= row and row <= sel.end.row and b_col <= col and col < e_col;
@@ -3134,36 +3280,366 @@ pub const Editor = struct {
     inline fn is_point_before_selection(self: *const Self, sel_: anytype, y_: i32, x_: i32) bool {
         const y: u32 = if (y_ < 0) return true else @intCast(y_);
         const sel = sel_;
-        const row = self.view.row + y;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (y >= text_layout.rows.items.len) return false;
+        const row = text_layout.rows.items[y].line;
         if (row < sel.begin.row) return true;
         const x: u32 = if (x_ < 0) return true else @intCast(x_);
-        const col = self.view.col + x;
+        const col = (text_layout.to_buffer(y, x) orelse return false).col;
         return row == sel.begin.row and col < sel.begin.col;
     }
 
-    pub inline fn screen_cursor(self: *const Self, cursor: *const Cursor) ?Cursor {
-        return if (self.view.is_visible(cursor)) .{
-            .row = cursor.row - self.view.row,
-            .col = cursor.col - self.view.col,
-        } else null;
+    /// The rows of the text for the view as it is now, made again when it
+    /// changed. While drawing they include the row partly shown by smooth
+    /// scrolling.
+    /// The rows of the text from row `top` of the whole text (see top_row),
+    /// as for the gutter, which draws from the row the terminal's smooth
+    /// scrolling starts at
+    pub fn layout_at(self: *const Self, top: usize, rows: usize, cols: usize) *const TextLayout {
+        const root = self.buf_root() catch null;
+        const map = self.wrap_map();
+        const key: TextLayout.Key = .{
+            .root = if (root) |r| @intFromPtr(r) else 0,
+            .lines = if (root) |r| r.lines() else 0,
+            .top = top,
+            .left_col = if (map != null) 0 else self.view.col,
+            .rows = rows,
+            .cols = cols,
+            .wrap_generation = if (map != null) self.text_layouts.wrap_generation else 0,
+        };
+        const cache = self.text_layouts;
+        for (&cache.slots, 0..) |*slot, i| if (slot.key) |k| if (std.meta.eql(k, key)) {
+            cache.recent = @intCast(i);
+            return slot;
+        };
+        cache.recent ^= 1;
+        const slot = &cache.slots[cache.recent];
+        if (map != null) if (root) |r| {
+            // the options the wrap map was synced with
+            slot.make_wrapped(self.allocator, key, r, &cache.wrap, cache.wrap_opts.?, self.metrics) catch {};
+            return slot;
+        };
+        slot.make_unwrapped(self.allocator, key) catch {};
+        return slot;
     }
 
-    inline fn drawn_cursor(self: *const Self, cursor: *const Cursor) ?Cursor {
-        if (!self.is_row_drawn(cursor.row)) return null;
-        if (cursor.col < self.view.col or cursor.col >= self.view.col + self.draw_cols()) return null;
-        return .{ .row = cursor.row - self.view.row, .col = cursor.col - self.view.col };
+    /// the text drawn and the gutter beside it, from another row while the
+    /// terminal scrolls smoothly, each keep their rows; and the rows of the
+    /// lines with wrapping
+    const LayoutCache = struct {
+        slots: [2]TextLayout = .{ .{}, .{} },
+        recent: u1 = 0,
+        wrap: WrapMap = .{},
+        /// what `wrap` counts the rows of
+        wrap_root: ?Buffer.Root = null,
+        wrap_opts: ?wrap.Options = null,
+        /// and the widths of the graphemes: tabs expand to other columns
+        wrap_tab_width: usize = 0,
+        wrap_metrics_ctx: usize = 0,
+        /// changes when the rows of the lines change, the rows of the whole
+        /// text move then
+        wrap_generation: usize = 1,
+        /// where the view is in the text, moved by edits before it, for
+        /// view.row and top_col: see move_anchor_with_edits
+        pending_anchor: ?Cursor = null,
+        /// the buffer told it is too large for wrapping, to tell once
+        wrap_refused: usize = 0,
+        /// the last top_row, for the view at line `line`, column `col`
+        top_row: ?struct { line: usize, col: usize, generation: usize, row: usize } = null,
+    };
+
+    /// files larger than this are not wrapped
+    const wrap_max_bytes = 8 * 1024 * 1024;
+    /// nor files with lines wider than this
+    const wrap_max_line_width = 256 * 1024;
+
+    /// Soft wrapping is on, and the buffer is not too large for it
+    pub fn is_wrapping(self: *const Self) bool {
+        // the global setting, as reloaded with the config
+        if (!tui.config().wrap_lines or self.view.cols == 0) return false;
+        const buffer = self.buffer orelse return false;
+        if (buffer.root.length() <= wrap_max_bytes and buffer.longest_line_len <= wrap_max_line_width) return true;
+        if (self.text_layouts.wrap_refused != @intFromPtr(buffer)) {
+            self.text_layouts.wrap_refused = @intFromPtr(buffer);
+            self.logger.print("soft wrapping is off for this file: larger than {d} MiB or with lines wider than {d} columns", .{ wrap_max_bytes / (1024 * 1024), wrap_max_line_width });
+        }
+        return false;
     }
 
-    inline fn is_row_drawn(self: *const Self, row: usize) bool {
-        return self.view.row <= row and row < self.view.row + self.draw_rows();
+    /// The rows of the lines with wrapping, for the buffer as it is now, null
+    /// without wrapping
+    pub fn wrap_map(self: *const Self) ?*const WrapMap {
+        if (!self.is_wrapping()) {
+            // edits and scrolling meanwhile are not followed: counted again
+            // from scratch when wrapping is back, for the view as it is then
+            self.text_layouts.wrap_root = null;
+            self.text_layouts.pending_anchor = null;
+            return null;
+        }
+        self.sync_wrap_map() catch return null;
+        return &self.text_layouts.wrap;
     }
 
-    inline fn screen_pos_y(self: *Self) usize {
-        return self.primary.row - self.view.row;
+    /// Count the rows of the lines again where the text or the width changed
+    fn sync_wrap_map(self: *const Self) error{ Stop, OutOfMemory }!void {
+        const cache = self.text_layouts;
+        const root = try self.buf_root();
+        const opts: wrap.Options = .{
+            .width = self.view.cols,
+            .indent = switch (tui.config().wrap_indent) {
+                .none => .none,
+                .same => .same,
+                .extra => .extra,
+            },
+            .extra_indent = self.indent_size,
+        };
+        const same_metrics = cache.wrap_tab_width == self.metrics.tab_width and cache.wrap_metrics_ctx == @intFromPtr(self.metrics.ctx);
+        const same_opts = same_metrics and if (cache.wrap_opts) |o| std.meta.eql(o, opts) else false;
+        if (same_opts and cache.wrap_root == root) return;
+        defer {
+            cache.wrap_root = root;
+            cache.wrap_opts = opts;
+            cache.wrap_tab_width = self.metrics.tab_width;
+            cache.wrap_metrics_ctx = @intFromPtr(self.metrics.ctx);
+            cache.wrap_generation +%= 1;
+        }
+        if (same_opts) if (cache.wrap_root) |old| {
+            if (try self.sync_wrap_map_edits(old, root, opts)) return;
+        };
+        const counts = try self.allocator.alloc(u32, root.lines());
+        defer self.allocator.free(counts);
+        const n = wrap.count_rows(root, 0, opts, self.metrics, counts);
+        try cache.wrap.set_all(self.allocator, counts[0..n]);
     }
 
-    inline fn screen_pos_x(self: *Self) usize {
-        return self.primary.col - self.view.col;
+    /// Count again only the lines an edit from `old` to `root` changed, each
+    /// change for itself, false when the edit is not known. Where the view is
+    /// moves with the text before it, see pending_anchor.
+    fn sync_wrap_map_edits(self: *const Self, old: Buffer.Root, root: Buffer.Root, opts: wrap.Options) error{OutOfMemory}!bool {
+        const buffer = self.buffer orelse return false;
+        const eol_mode = buffer.file_eol_mode;
+        const diff = try buffer.edit_set_between(old, root, eol_mode) orelse return false;
+        const edits = EditSet.collect(self.allocator, .{ .bytes = diff.edit_set }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer self.allocator.free(edits);
+        if (edits.len == 0) return true;
+        const map = &self.text_layouts.wrap;
+        if (edits[edits.len - 1].end.row >= map.lines) return false;
+        // the lines added by the edits before each, for where its lines are now
+        const added = try self.allocator.alloc(isize, edits.len);
+        defer self.allocator.free(added);
+        var sum: isize = 0;
+        for (edits, added) |edit, *before| {
+            before.* = sum;
+            sum += @as(isize, @intCast(std.mem.count(u8, edit.text, "\n"))) - @as(isize, @intCast(edit.end.row - edit.begin.row));
+        }
+        self.move_anchor_with_edits(old, root, edits);
+        // the last edit first: the lines of the edits before it stay where they were
+        var i = edits.len;
+        while (i > 0) {
+            i -= 1;
+            const edit = edits[i];
+            const new_first: isize = @as(isize, @intCast(edit.begin.row)) + added[i];
+            if (new_first < 0) return false;
+            const counts = try self.allocator.alloc(u32, std.mem.count(u8, edit.text, "\n") + 1);
+            defer self.allocator.free(counts);
+            if (wrap.count_rows(root, @intCast(new_first), opts, self.metrics, counts) != counts.len) return false;
+            try map.splice(self.allocator, edit.begin.row, edit.end.row - edit.begin.row + 1, counts);
+        }
+        return map.lines == root.lines();
+    }
+
+    /// Where `position` (a byte in a line) is after `edits`, in the positions
+    /// before them in order: moved by text inserted or removed before it, to
+    /// the beginning of an edit that removes it. Text inserted at it comes
+    /// after it.
+    fn position_after_edits(position: EditSet.Position, edits: []const EditSet.Edit) EditSet.Position {
+        var at = position;
+        // the last edit first, the positions of the edits before it stay valid
+        var i = edits.len;
+        while (i > 0) {
+            i -= 1;
+            const edit = edits[i];
+            const ends_before = edit.end.order(at) == .lt or (edit.end.order(at) == .eq and edit.begin.order(at) == .lt);
+            if (ends_before) {
+                const new_end: EditSet.Position = if (std.mem.lastIndexOfScalar(u8, edit.text, '\n')) |last_nl|
+                    .{ .row = edit.begin.row + std.mem.count(u8, edit.text, "\n"), .pos = edit.text.len - last_nl - 1 }
+                else
+                    .{ .row = edit.begin.row, .pos = edit.begin.pos + edit.text.len };
+                if (edit.end.row == at.row)
+                    at = .{ .row = new_end.row, .pos = new_end.pos + (at.pos - edit.end.pos) }
+                else
+                    at.row = at.row - edit.end.row + new_end.row;
+            } else if (edit.begin.order(at) == .lt) {
+                // removed with the text around it
+                at = edit.begin;
+            }
+        }
+        return at;
+    }
+
+    /// Move where the view is in the text (view.row and top_col, or the
+    /// pending anchor) with `edits` from `old` to `root`: text inserted or
+    /// removed before it moves it, so that the same text stays at the top.
+    /// Applied by sync_scroll_to_wrap.
+    fn move_anchor_with_edits(self: *const Self, old: Buffer.Root, root: Buffer.Root, edits: []const EditSet.Edit) void {
+        const cache = self.text_layouts;
+        const from = cache.pending_anchor orelse Cursor{ .row = self.view.row, .col = self.top_col };
+        const pos = old.get_line_width_to_pos(from.row, from.col, self.metrics) catch return;
+        const anchor = position_after_edits(.{ .row = from.row, .pos = pos }, edits);
+        // the columns move also where the bytes do not, as with a tab for a space
+        const col = root.pos_to_width(anchor.row, anchor.pos, self.metrics) catch 0;
+        if (anchor.row == from.row and col == from.col) return;
+        cache.pending_anchor = .{ .row = anchor.row, .col = col };
+    }
+
+    /// The rows of buffer line `line` with wrapping, kept by the wrap map until
+    /// the text or the width changes, or sync_scroll_to_wrap lets go of them
+    pub fn wrap_line_rows(self: *const Self, line: usize) error{ Stop, OutOfMemory }![]const wrap.Row {
+        const root = try self.buf_root();
+        // the options the wrap map was synced with
+        const opts = self.text_layouts.wrap_opts orelse return error.Stop;
+        return self.text_layouts.wrap.line_rows(self.allocator, root, line, opts, self.metrics);
+    }
+
+    /// Which row of its line `cursor` is on, with wrapping
+    fn wrap_row_in_line(self: *const Self, cursor: Cursor) usize {
+        const rows = self.wrap_line_rows(cursor.row) catch return 0;
+        return wrap.row_of_col(rows, cursor.col);
+    }
+
+    /// The row of the whole text at the top of the view: with wrapping the
+    /// rows of the lines before it and of its line above it, without it the
+    /// buffer line. Scrolling counts these rows.
+    pub fn top_row(self: *const Self) usize {
+        const map = self.wrap_map() orelse return self.view.row;
+        const cache = self.text_layouts;
+        // moved by an edit, not applied yet
+        const anchor = cache.pending_anchor orelse Cursor{ .row = self.view.row, .col = self.top_col };
+        if (cache.top_row) |last| if (last.line == anchor.row and last.col == anchor.col and last.generation == cache.wrap_generation)
+            return last.row;
+        const row = map.row_of_line(anchor.row) + self.wrap_row_in_line(anchor);
+        cache.top_row = .{ .line = anchor.row, .col = anchor.col, .generation = cache.wrap_generation, .row = row };
+        return row;
+    }
+
+    /// Scroll the top of the view to row `row` of the whole text, see top_row
+    fn set_top_row(self: *Self, row: usize) void {
+        self.text_layouts.pending_anchor = null;
+        const map = self.wrap_map() orelse {
+            self.view.row = row;
+            return;
+        };
+        const at = map.line_of_row(row);
+        self.view.row = at.line;
+        const rows = self.wrap_line_rows(at.line) catch {
+            self.top_col = 0;
+            return;
+        };
+        self.top_col = rows[@min(at.row, rows.len - 1)].begin_col;
+    }
+
+    /// The row of the whole text `cursor` is on, see top_row
+    pub fn text_row_of(self: *const Self, cursor: Cursor) usize {
+        const map = self.wrap_map() orelse return cursor.row;
+        return map.row_of_line(cursor.row) + self.wrap_row_in_line(cursor);
+    }
+
+    /// The row of the whole text the primary cursor is shown on, see
+    /// text_row_of and at_row_end
+    pub fn primary_text_row(self: *const Self) usize {
+        const primary = self.get_primary();
+        return self.text_row_of(primary.cursor) - @intFromBool(self.at_row_end(primary));
+    }
+
+    /// The row of the whole text buffer line `line` begins at, see top_row
+    pub fn text_row_of_line(self: *const Self, line: usize) usize {
+        const map = self.wrap_map() orelse return line;
+        return map.row_of_line(line);
+    }
+
+    /// The rows of the whole text, see top_row
+    pub fn text_row_count(self: *const Self) usize {
+        const lines = (self.buf_root() catch return 0).lines();
+        const map = self.wrap_map() orelse return lines;
+        return map.total;
+    }
+
+    /// After the rows of the lines changed, as by an edit, a resize or turning
+    /// wrapping on or off, the scroll animations go on from where the view is
+    /// in the text, at the beginning of the row it is in
+    fn sync_scroll_to_wrap(self: *Self) void {
+        // between operations, none holds rows of the wrap map: past the rows
+        // kept they are found again
+        if (self.text_layouts.wrap.rows.count() > WrapMap.rows_kept) self.text_layouts.wrap.forget_rows(self.allocator);
+        const generation = if (self.wrap_map() != null) self.text_layouts.wrap_generation else 0;
+        if (generation == self.scroll_wrap_generation) return;
+        self.scroll_wrap_generation = generation;
+        // where the view is moved by edits before it
+        if (self.text_layouts.pending_anchor) |anchor| {
+            self.view.row = anchor.row;
+            self.top_col = anchor.col;
+            self.text_layouts.pending_anchor = null;
+        }
+        if (generation != 0) {
+            // no scrolling sideways with wrapping
+            self.view.col = 0;
+            self.hscroll_anim.jump_to(.at(0));
+        } else self.top_col = 0;
+        const row = self.top_row();
+        self.set_top_row(row);
+        if (self.scroll_anim.pos.cell != row or self.scroll_anim.animating())
+            self.scroll_anim.jump_to(.{ .cell = row, .offset = self.scroll_anim.pos.offset });
+    }
+
+    /// Where `cursor` is in the full rows of the view, null where it is not
+    pub fn screen_cursor(self: *const Self, cursor: *const Cursor) ?Cursor {
+        const pos = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).to_screen(cursor.row, cursor.col) orelse return null;
+        if (pos.y >= self.view.rows or pos.x >= self.view.cols) return null;
+        return .{ .row = pos.y, .col = pos.x };
+    }
+
+    /// Where `cursor` is in the rows drawn, null where it is not
+    fn drawn_cursor(self: *const Self, cursor: *const Cursor) ?Cursor {
+        const pos = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols()).to_screen(cursor.row, cursor.col) orelse return null;
+        if (pos.x >= self.draw_cols()) return null;
+        return .{ .row = pos.y, .col = pos.x };
+    }
+
+    /// The buffer position at screen cell `y`, `x` of the text, also beyond
+    /// the edges of the view, as for dragging there. Past the end of a line or
+    /// of the buffer, callers clamp it.
+    pub fn screen_to_buffer(self: *const Self, y: i64, x: i64) Cursor {
+        const l = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        if (y >= 0 and y < l.rows.items.len) {
+            const r = l.rows.items[@intCast(y)];
+            if (x < 0) return .{ .row = r.line, .col = r.begin_col -| @as(usize, @intCast(-x)) };
+            return l.to_buffer(@intCast(y), @intCast(x)).?;
+        }
+        // beyond the rows of the text, which have no row in the layout
+        if (self.wrap_map()) |map| {
+            const text_row: usize = @intCast(@max(0, @as(i64, @intCast(self.top_row())) + y));
+            const at = map.line_of_row(text_row);
+            const rows = self.wrap_line_rows(at.line) catch return .{ .row = at.line };
+            const k = @min(at.row, rows.len - 1);
+            const r = rows[k];
+            const col = if (x < 0) r.begin_col else r.begin_col + (@as(usize, @intCast(x)) -| r.x);
+            return .{ .row = at.line, .col = if (k + 1 < rows.len) @min(col, rows[k + 1].begin_col -| 1) else col };
+        }
+        const row = if (y < 0) self.view.row -| @as(usize, @intCast(-y)) else self.view.row + @as(usize, @intCast(y));
+        const col = if (x < 0) self.view.col -| @as(usize, @intCast(-x)) else self.view.col + @as(usize, @intCast(x));
+        return .{ .row = row, .col = col };
+    }
+
+    /// Move `cursor` to the screen cell `y`, `x` of the text, see screen_to_buffer
+    pub fn move_cursor_to_screen(self: *const Self, root: Buffer.Root, cursor: *Cursor, y: i64, x: i64) void {
+        const pos = self.screen_to_buffer(y, x);
+        cursor.row = pos.row;
+        cursor.col = pos.col;
+        cursor.clamp_to_buffer(root, self.metrics);
+        cursor.target = cursor.col;
     }
 
     fn update_event(self: *Self) !void {
@@ -3226,12 +3702,18 @@ pub const Editor = struct {
         } else if (self.last.primary.selection) |_|
             try self.send_editor_selection_removed();
 
-        if (lines != self.last.lines or !self.view.eql(self.last.view)) {
+        // with wrapping the view moves within its top line, and the rows of the
+        // whole text change with the text and the width
+        const top = self.top_row();
+        const row_count = self.text_row_count();
+        if (lines != self.last.lines or !self.view.eql(self.last.view) or top != self.last.top_row or row_count != self.last.text_rows) {
             self.refresh_info_box();
             try self.send_editor_view(lines, self.view);
         }
 
         self.last.view = self.view;
+        self.last.top_row = top;
+        self.last.text_rows = row_count;
         self.last.lines = lines;
         self.last.primary = primary.*;
         self.last.dirty = dirty;
@@ -3292,8 +3774,10 @@ pub const Editor = struct {
         _ = try self.handlers.msg(.{ "E", "sel", "none" });
     }
 
+    /// the lines and the top line, and the rows of the whole text and the
+    /// top row, which differ with wrapping
     fn send_editor_view(self: *const Self, lines: usize, view: View) !void {
-        _ = try self.handlers.msg(.{ "E", "view", lines, view.rows, view.row });
+        _ = try self.handlers.msg(.{ "E", "view", lines, view.rows, view.row, self.text_row_count(), self.top_row() });
     }
 
     fn send_editor_modified(self: *Self) !void {
@@ -3416,14 +3900,28 @@ pub const Editor = struct {
         const info = self.get_info_box() catch return false;
         const begin = range.begin;
         const end_row = if (range.end.row > begin.row and range.end.col == 0) range.end.row - 1 else range.end.row;
-        const view_end = self.view.row + self.view.rows;
-        if (self.view.rows == 0 or end_row < self.view.row or begin.row >= view_end) return false;
-        if (begin.col < self.view.col or begin.col >= self.view.col + self.view.cols) return false;
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        const full_rows = text_layout.rows.items[0..@min(self.view.rows, text_layout.rows.items.len)];
+        if (full_rows.len == 0) return false;
+        const first_line = full_rows[0].line;
+        const last_line = full_rows[full_rows.len - 1].line;
+        if (end_row < first_line or begin.row > last_line) return false;
+        // above the view the box goes below the top row, in the column of the range
+        const begin_pos: TextLayout.Pos = if (begin.row < first_line) .{
+            .y = 0,
+            .x = if (begin.col < full_rows[0].begin_col) return false else full_rows[0].x + begin.col - full_rows[0].begin_col,
+        } else text_layout.to_screen(begin.row, begin.col) orelse return false;
+        if (begin_pos.y >= full_rows.len or begin_pos.x >= self.view.cols) return false;
         const top: usize = @intCast(@max(0, self.plane.abs_y()));
         const bottom = top + self.plane.dim_y();
-        const x = @as(usize, @intCast(@max(0, self.plane.abs_x()))) + begin.col - self.view.col;
-        const above_end = top + (begin.row -| self.view.row);
-        const start = if (end_row < view_end) top + end_row - self.view.row + 1 else bottom;
+        const x = @as(usize, @intCast(@max(0, self.plane.abs_x()))) + begin_pos.x;
+        const above_end = top + if (begin.row < first_line) 0 else begin_pos.y;
+        // the row of the end of the range, or the last row of its last line
+        const end_y: ?usize = if (end_row > last_line) null else if (end_row == range.end.row)
+            (if (text_layout.to_screen(end_row, range.end.col)) |pos| pos.y else (text_layout.line_rows(end_row) orelse unreachable).end - 1)
+        else
+            (text_layout.line_rows(end_row) orelse unreachable).end - 1;
+        const start = if (end_y) |y| (if (y < full_rows.len) top + y + 1 else bottom) else bottom;
         var rows: info_view.BoxRows = .{ .start = start, .below = bottom -| start, .above_end = above_end, .above = above_end -| top };
         if (rows.below == 0 and rows.above == 0)
             rows = .{ .start = above_end + 1, .below = bottom -| (above_end + 1), .above_end = above_end, .above = 0 };
@@ -3567,10 +4065,40 @@ pub const Editor = struct {
         if (related.written().len > 0) try info.append_content(.markdown, related.written());
     }
 
-    fn clamp_abs_offset(self: *Self, abs: bool, offset: usize, now: std.Io.Timestamp) void {
+    /// The view scrolled so that `cursor` is in it, as View.clamp_offset:
+    /// with wrapping by rows of the whole text (see top_row), and not sideways
+    /// `row_end` for a cursor shown at the end of the row before, see at_row_end
+    fn clamped_view(self: *Self, cursor: Cursor, row_end: bool, abs: bool, offset: usize) View {
+        self.sync_scroll_to_wrap();
         var dest: View = self.view;
+        if (self.wrap_map() != null) {
+            dest.row = if (self.scroll_anim.animating()) self.scroll_anim.dest().cell else self.top_row();
+            dest.col = 0;
+            const at: Cursor = .{ .row = self.text_row_of(cursor) - @intFromBool(row_end), .col = 0 };
+            dest.clamp_offset(&at, abs, offset);
+            return dest;
+        }
         if (self.scroll_anim.animating()) dest.row = self.scroll_anim.dest().cell;
-        dest.clamp_offset(&self.get_primary().cursor, abs, offset);
+        dest.clamp_offset(&cursor, abs, offset);
+        return dest;
+    }
+
+    /// Where the view is in the text, to go back to with scroll_to_view: with
+    /// wrapping `col` is the column its top row begins at
+    pub fn view_position(self: *const Self) View {
+        var view = self.view;
+        if (self.wrap_map() != null) view.col = self.top_col;
+        return view;
+    }
+
+    /// Scroll back to where view_position was
+    pub fn scroll_to_view(self: *Self, view: View, now: std.Io.Timestamp) void {
+        const row = if (self.wrap_map() != null) self.text_row_of(.{ .row = view.row, .col = view.col }) else view.row;
+        self.update_scroll_dest_abs(row, now);
+    }
+
+    fn clamp_abs_offset(self: *Self, abs: bool, offset: usize, now: std.Io.Timestamp) void {
+        const dest = self.clamped_view(self.get_primary().cursor, self.at_row_end(self.get_primary()), abs, offset);
         self.update_scroll_dest_abs(dest.row, now);
         if (dest.col != self.view.col) self.hscroll_anim.jump_to(.at(dest.col));
         self.view.col = dest.col;
@@ -3737,11 +4265,32 @@ pub const Editor = struct {
         std.mem.sort(?Match, self.matches.items, {}, less_fn);
     }
 
-    /// The visible words ordered by proximity to the cursor, skipping the word under it.
+    /// The columns of a buffer line that are shown
+    const ShownLine = struct { line: usize, begin_col: usize, end_col: usize };
+
+    /// The visible words of `view` ordered by proximity to the cursor,
+    /// skipping the word under it, with one row per buffer line
     fn compute_jump_labels(
         root: Buffer.Root,
         cursor: Cursor,
         view: View,
+        alphabet: []const u8,
+        metrics: Buffer.Metrics,
+        allocator: Allocator,
+    ) error{OutOfMemory}![]jump_labels.Label {
+        var shown: std.ArrayList(ShownLine) = .empty;
+        defer shown.deinit(allocator);
+        for (view.row..@min(view.row + view.rows, root.lines())) |line|
+            try shown.append(allocator, .{ .line = line, .begin_col = view.col, .end_col = view.col + view.cols });
+        return compute_jump_labels_shown(root, cursor, shown.items, alphabet, metrics, allocator);
+    }
+
+    /// The words in `shown` ordered by proximity to the cursor, skipping the
+    /// word under it
+    fn compute_jump_labels_shown(
+        root: Buffer.Root,
+        cursor: Cursor,
+        shown: []const ShownLine,
         alphabet: []const u8,
         metrics: Buffer.Metrics,
         allocator: Allocator,
@@ -3754,7 +4303,7 @@ pub const Editor = struct {
         const cursor_word = cursor_word_bounds(root, cursor, metrics);
         var scan: WordScan = .{
             .root = root,
-            .view = view,
+            .shown = shown,
             .cursor_word = cursor_word,
             .metrics = metrics,
             .allocator = allocator,
@@ -3781,7 +4330,8 @@ pub const Editor = struct {
 
     const WordScan = struct {
         root: Buffer.Root,
-        view: View,
+        shown: []const ShownLine,
+        line: ShownLine = .{ .line = 0, .begin_col = 0, .end_col = 0 },
         cursor_word: CursorWord,
         metrics: Buffer.Metrics,
         allocator: Allocator,
@@ -3798,8 +4348,10 @@ pub const Editor = struct {
         }
 
         fn collect(self: *WordScan) error{OutOfMemory}!void {
-            const row_end = @min(self.view.row + self.view.rows, self.root.lines());
-            for (self.view.row..row_end) |row| try self.collect_row(row);
+            for (self.shown) |line| {
+                self.line = line;
+                try self.collect_row(line.line);
+            }
         }
 
         fn collect_row(self: *WordScan, row: usize) error{OutOfMemory}!void {
@@ -3825,8 +4377,8 @@ pub const Editor = struct {
                 if (is_word)
                     self.add_candidate(.{ .row = self.row, .col = start }) catch |e| return .{ .err = e };
             }
-            if (col >= self.view.col + self.view.cols) return Buffer.Walker.stop;
-            if (is_word and !self.prev_is_word and col >= self.view.col)
+            if (col >= self.line.end_col) return Buffer.Walker.stop;
+            if (is_word and !self.prev_is_word and col >= self.line.begin_col)
                 self.start = col;
             return Buffer.Walker.keep_walking;
         }
@@ -3856,11 +4408,30 @@ pub const Editor = struct {
     pub fn begin_jump_labels(self: *Self) error{ Stop, OutOfMemory }![]const jump_labels.Label {
         const root = try self.buf_root();
         const alphabet = tui.config().jump_label_alphabet;
-        const labels = try compute_jump_labels(root, self.get_primary().cursor, self.view, alphabet, self.metrics, self.allocator);
+        const shown = try self.shown_lines(self.allocator);
+        defer self.allocator.free(shown);
+        const labels = try compute_jump_labels_shown(root, self.get_primary().cursor, shown, alphabet, self.metrics, self.allocator);
         self.clear_jump_labels();
         self.jump_labels_ = labels;
         self.need_render();
         return labels;
+    }
+
+    /// The columns shown of the buffer lines in the full rows of the view
+    fn shown_lines(self: *const Self, allocator: Allocator) error{OutOfMemory}![]ShownLine {
+        var shown: std.ArrayList(ShownLine) = .empty;
+        errdefer shown.deinit(allocator);
+        const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+        const rows = text_layout.rows.items[0..@min(self.view.rows, text_layout.rows.items.len)];
+        for (rows) |row| {
+            const end_col = if (row.last) row.begin_col + (self.view.cols -| row.x) else row.end_col;
+            if (shown.items.len > 0 and shown.items[shown.items.len - 1].line == row.line) {
+                shown.items[shown.items.len - 1].end_col = end_col;
+                continue;
+            }
+            try shown.append(allocator, .{ .line = row.line, .begin_col = row.begin_col, .end_col = end_col });
+        }
+        return shown.toOwnedSlice(allocator);
     }
 
     pub fn get_jump_labels(self: *const Self) []const jump_labels.Label {
@@ -3890,7 +4461,7 @@ pub const Editor = struct {
         if (primary.selection) |_| extend_selection_to(primary, dest);
         primary.cursor = dest;
         primary.check_selection();
-        if (self.view.is_visible(&primary.cursor))
+        if (self.screen_cursor(&primary.cursor) != null)
             self.clamp(ctx.now)
         else
             try self.scroll_view_center(ctx);
@@ -3910,6 +4481,8 @@ pub const Editor = struct {
     }
 
     fn with_cursor_const(root: Buffer.Root, move: cursor_operator_const, cursel: *CurSel, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         try move(root, &cursel.cursor, metrics);
     }
 
@@ -3934,6 +4507,8 @@ pub const Editor = struct {
     }
 
     fn with_cursor_const_arg(root: Buffer.Root, move: cursor_operator_const_arg, cursel: *CurSel, ctx: Context, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         try move(root, &cursel.cursor, ctx, metrics);
     }
 
@@ -3946,6 +4521,8 @@ pub const Editor = struct {
     }
 
     fn with_cursor_and_view_const(root: Buffer.Root, move: cursor_view_operator_const, cursel: *CurSel, view: *const View, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         try move(root, &cursel.cursor, view, metrics);
     }
 
@@ -3962,10 +4539,14 @@ pub const Editor = struct {
     }
 
     fn with_cursor(root: Buffer.Root, move: cursor_operator, cursel: *CurSel, allocator: Allocator) error{Stop}!Buffer.Root {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         return try move(root, &cursel.cursor, allocator);
     }
 
     pub fn with_selection_const(root: Buffer.Root, move: cursor_operator_const, cursel: *CurSel, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         const sel = cursel.enable_selection();
         try move(root, &sel.end, metrics);
         cursel.cursor = sel.end;
@@ -3998,6 +4579,8 @@ pub const Editor = struct {
     }
 
     fn with_selection_const_arg(root: Buffer.Root, move: cursor_operator_const_arg, cursel: *CurSel, ctx: Context, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         const sel = cursel.enable_selection();
         try move(root, &sel.end, ctx, metrics);
         cursel.cursor = sel.end;
@@ -4015,6 +4598,8 @@ pub const Editor = struct {
     }
 
     fn with_selection_and_view_const(root: Buffer.Root, move: cursor_view_operator_const, cursel: *CurSel, view: *const View, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         const sel = cursel.enable_selection();
         try move(root, &sel.end, view, metrics);
         cursel.cursor = sel.end;
@@ -4031,6 +4616,8 @@ pub const Editor = struct {
     }
 
     fn with_cursel_mut(self: *Self, root: Buffer.Root, op: cursel_operator_mut, cursel: *CurSel, allocator: Allocator) error{Stop}!Buffer.Root {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         return op(self, root, cursel, allocator);
     }
 
@@ -4103,6 +4690,8 @@ pub const Editor = struct {
     }
 
     fn with_cursel_const_once_arg(root: Buffer.Root, move: cursel_operator_mut_once_arg, cursel: *CurSel, ctx: Context, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         try move(root, cursel, ctx, metrics);
     }
 
@@ -4132,6 +4721,8 @@ pub const Editor = struct {
     }
 
     fn with_cursel_mut_arg(self: *Self, root: Buffer.Root, op: cursel_operator_mut_arg, cursel: *CurSel, allocator: Allocator, ctx: Context) error{Stop}!Buffer.Root {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         return op(self, root, cursel, allocator, ctx);
     }
 
@@ -4149,6 +4740,8 @@ pub const Editor = struct {
     }
 
     fn with_cursel_const(root: Buffer.Root, op: cursel_operator_const, cursel: *CurSel, metrics: Buffer.Metrics) error{Stop}!void {
+        // moved otherwise than by screen rows: what they kept is gone
+        cursel.screen_x = null;
         return op(root, cursel, metrics);
     }
 
@@ -4475,7 +5068,7 @@ pub const Editor = struct {
         const root = self.buf_root() catch return;
         if (actions.alt_click) {
             var at: Cursor = .{};
-            at.move_abs(root, &self.view, @intCast(y), @intCast(x), self.metrics) catch return;
+            self.move_cursor_to_screen(root, &at, y, x);
             if (self.remove_cursor_at(at))
                 return;
             try self.push_cursor();
@@ -4486,7 +5079,9 @@ pub const Editor = struct {
         primary.disable_selection();
         self.selection_mode = .char;
         try self.send_editor_jump_source();
-        primary.cursor.move_abs(root, &self.view, @intCast(y), @intCast(x), self.metrics) catch return;
+        self.move_cursor_to_screen(root, &primary.cursor, y, x);
+        // placed by the mouse, not where moving up and down left it
+        primary.screen_x = null;
         self.collapse_cursors();
         self.clamp_mouse(root_mod.get_now());
         try self.send_editor_jump_destination();
@@ -4512,7 +5107,9 @@ pub const Editor = struct {
         const root = self.buf_root() catch return;
         primary.disable_selection();
         self.selection_mode = .word;
-        primary.cursor.move_abs(root, &self.view, @intCast(y), @intCast(x), self.metrics) catch return;
+        self.move_cursor_to_screen(root, &primary.cursor, y, x);
+        // placed by the mouse, not where moving up and down left it
+        primary.screen_x = null;
         self.selection_drag_initial = self.select_word_at_cursor(primary) catch |e| switch (e) {
             error.Stop => primary.to_selection(),
         };
@@ -4526,7 +5123,9 @@ pub const Editor = struct {
         const root = self.buf_root() catch return;
         primary.disable_selection();
         self.selection_mode = .line;
-        primary.cursor.move_abs(root, &self.view, @intCast(y), @intCast(x), self.metrics) catch return;
+        self.move_cursor_to_screen(root, &primary.cursor, y, x);
+        // placed by the mouse, not where moving up and down left it
+        primary.screen_x = null;
         self.select_line_at_cursor(root, primary, .exclude_eol);
         self.selection_drag_initial = primary.selection;
         self.collapse_cursors();
@@ -4539,7 +5138,9 @@ pub const Editor = struct {
         const primary = self.get_primary();
         const root = self.buf_root() catch return;
         const sel = primary.enable_selection();
-        sel.end.move_abs(root, &self.view, @intCast(y_), @intCast(x_), self.metrics) catch return;
+        self.move_cursor_to_screen(root, &sel.end, y_, x_);
+        // placed by the mouse, not where moving up and down left it
+        primary.screen_x = null;
         if (x < 0) {
             const overshoot: usize = @intCast(-x);
             sel.end.col = sel.end.col -| overshoot;
@@ -4591,10 +5192,12 @@ pub const Editor = struct {
             self.rectangle_anchor = null;
             return;
         }
+        if (self.wrap_map()) |map| return self.rectangle_drag_rows(root, map, anchor, y, x, now);
         const last_row = root.lines() - 1;
         // beyond the edges of the view, to scroll there
-        const row = @min(if (y < 0) self.view.row -| @as(usize, @intCast(-y)) else self.view.row + @as(usize, @intCast(y)), last_row);
-        const col = if (x < 0) self.view.col -| @as(usize, @intCast(-x)) else self.view.col + @as(usize, @intCast(x));
+        const pos = self.screen_to_buffer(y, x);
+        const row = @min(pos.row, last_row);
+        const col = pos.col;
         const left = @min(anchor.col, col);
         const right = @max(anchor.col, col);
         // the cursors kept, as they were before the rectangle, sharing the
@@ -4632,12 +5235,133 @@ pub const Editor = struct {
         self.selection_mode = .char;
         if (self.drag_no_scroll) return;
         // scroll to the row of the mouse, which can be left out of the rectangle
-        var dest: View = self.view;
-        if (self.scroll_anim.animating()) dest.row = self.scroll_anim.dest().cell;
-        dest.clamp_offset(&mouse_cursor, true, 0);
+        const dest = self.clamped_view(mouse_cursor, false, true, 0);
         self.update_scroll_dest_abs(dest.row, now);
         if (dest.col != self.view.col) self.hscroll_anim.jump_to(.at(dest.col));
         self.view.col = dest.col;
+    }
+
+    /// rectangle_drag with wrapping: the rectangle is of screen rows, a line
+    /// that takes more than one gets a selection on each row in it. The
+    /// columns of all the rows of a line are found in one walk along it.
+    fn rectangle_drag_rows(self: *Self, root: Buffer.Root, map: *const WrapMap, anchor: @typeInfo(@FieldType(Self, "rectangle_anchor")).optional.child, y: c_int, x: c_int, now: std.Io.Timestamp) void {
+        // in rows of the whole text, see top_row, beyond the view to scroll there
+        const last = map.total -| 1;
+        const anchor_row = @min(self.text_row_of(.{ .row = anchor.row, .col = anchor.col }), last);
+        const mouse_row: usize = @min(@as(usize, @intCast(@max(0, @as(i64, @intCast(self.top_row())) + y))), last);
+        const mouse_x: usize = @intCast(@max(0, x));
+        const left_x = @min(anchor.x, mouse_x);
+        const right_x = @max(anchor.x, mouse_x);
+        const first_row = @min(anchor_row, mouse_row);
+        const parts = self.allocator.alloc(RectanglePart, @max(anchor_row, mouse_row) + 1 - first_row) catch return;
+        defer self.allocator.free(parts);
+        var at = map.line_of_row(first_row);
+        var i: usize = 0;
+        while (i < parts.len) : (at = .{ .line = at.line + 1, .row = 0 }) {
+            const rows = self.wrap_line_rows(at.line) catch return;
+            const k0 = @min(at.row, rows.len - 1);
+            const count = @min(rows.len - k0, parts.len - i);
+            const line_parts = parts[i .. i + count];
+            for (line_parts, k0..) |*part, k| {
+                const row = rows[k];
+                // the last row of the line ends where the line does, found by the walk
+                const row_end = if (k + 1 < rows.len) rows[k + 1].begin_col else std.math.maxInt(usize);
+                part.* = .{
+                    .line = at.line,
+                    .anchor_col = @min(row.begin_col + (anchor.x -| row.x), row_end),
+                    .mouse_col = @min(row.begin_col + (mouse_x -| row.x), row_end),
+                    .left_col = row.begin_col + (left_x -| row.x),
+                    .row_end = row_end,
+                };
+            }
+            const width = rectangle_line_parts(self.allocator, root, at.line, line_parts, k0 + count == rows.len, self.metrics) catch return;
+            if (k0 + count == rows.len) line_parts[line_parts.len - 1].row_end = width;
+            i += count;
+        }
+        self.cursels.clearRetainingCapacity();
+        for (self.rectangle_base.items) |kept|
+            (self.cursels.addOne(self.allocator) catch return).* = kept;
+        const base = self.cursels.items.len;
+        var mouse_cursor: Cursor = .{};
+        // from the click to the mouse, so that the primary cursor, the last
+        // one, is on the row of the mouse
+        var r = anchor_row;
+        while (true) : (r = if (mouse_row > r) r + 1 else r - 1) {
+            const part = parts[r - first_row];
+            const end_col = @min(part.mouse_col, part.row_end);
+            if (r == mouse_row) mouse_cursor = .{ .row = part.line, .col = end_col, .target = end_col };
+            const in_rectangle = if (right_x > left_x) part.row_end > part.left_col else part.row_end >= part.left_col;
+            if (in_rectangle) {
+                const begin_col = @min(part.anchor_col, part.row_end);
+                const begin: Cursor = .{ .row = part.line, .col = begin_col, .target = begin_col };
+                const end: Cursor = .{ .row = part.line, .col = end_col, .target = end_col };
+                (self.cursels.addOne(self.allocator) catch return).* = .{
+                    .cursor = end,
+                    .selection = if (begin.eql(end)) null else .{ .begin = begin, .end = end },
+                };
+            }
+            if (r == mouse_row) break;
+        }
+        // every row ends before the columns: a cursor where the mouse is
+        if (self.cursels.items.len == base)
+            (self.cursels.addOne(self.allocator) catch return).* = .{ .cursor = mouse_cursor };
+        self.merge_cursels() catch {};
+        self.rectangle_cursels = self.cursels.items.len;
+        self.selection_mode = .char;
+        if (self.drag_no_scroll) return;
+        const dest = self.clamped_view(mouse_cursor, false, true, 0);
+        self.update_scroll_dest_abs(dest.row, now);
+    }
+
+    /// A screen row of a rectangular selection with wrapping
+    const RectanglePart = struct {
+        line: usize,
+        /// the columns of the anchor and the mouse on the row, moved to the
+        /// beginning of their graphemes by rectangle_line_parts
+        anchor_col: usize,
+        mouse_col: usize,
+        /// the column of the left edge of the rectangle on the row
+        left_col: usize,
+        /// where the row ends, the next row begins
+        row_end: usize,
+    };
+
+    /// Move the columns of `parts`, rows of buffer line `line` in order, to
+    /// the beginning of the graphemes they are in, in one walk along the line,
+    /// past its end to its end. Returns the width of the line when `to_end`,
+    /// else the column the walk stopped at.
+    fn rectangle_line_parts(allocator: Allocator, root: Buffer.Root, line: usize, parts: []RectanglePart, to_end: bool, metrics: Buffer.Metrics) error{OutOfMemory}!usize {
+        const ColTarget = struct { col: usize, ref: *usize };
+        const targets = try allocator.alloc(ColTarget, parts.len * 2);
+        defer allocator.free(targets);
+        for (parts, 0..) |*part, i| {
+            targets[2 * i] = .{ .col = part.anchor_col, .ref = &part.anchor_col };
+            targets[2 * i + 1] = .{ .col = part.mouse_col, .ref = &part.mouse_col };
+        }
+        std.mem.sort(ColTarget, targets, {}, struct {
+            fn less(_: void, a: ColTarget, b: ColTarget) bool {
+                return a.col < b.col;
+            }
+        }.less);
+        const Ctx = struct {
+            col: usize = 0,
+            targets: []ColTarget,
+            next: usize = 0,
+            to_end: bool,
+            fn walker(ctx_: *anyopaque, egc: []const u8, wcwidth: usize, _: Buffer.Metrics) Buffer.Walker {
+                const ctx: *@This() = @ptrCast(@alignCast(ctx_));
+                if (egc[0] == '\n') return Buffer.Walker.stop;
+                while (ctx.next < ctx.targets.len and ctx.targets[ctx.next].col < ctx.col + wcwidth) : (ctx.next += 1)
+                    ctx.targets[ctx.next].ref.* = ctx.col;
+                ctx.col += wcwidth;
+                return if (ctx.next >= ctx.targets.len and !ctx.to_end) Buffer.Walker.stop else Buffer.Walker.keep_walking;
+            }
+        };
+        var ctx: Ctx = .{ .targets = targets, .to_end = to_end };
+        root.walk_egc_forward(line, Ctx.walker, &ctx, metrics) catch {};
+        // a column not in a grapheme is beyond the end of the line
+        for (targets[ctx.next..]) |target| target.ref.* = ctx.col;
+        return ctx.col;
     }
 
     /// The columns of a line of a rectangular selection, from one walk along
@@ -4734,12 +5458,13 @@ pub const Editor = struct {
             var hi = bounds[g].hi;
             var survivor = g;
             // the members of the group: what overlaps the selection so far, or
-            // equals the cursor
+            // equals the cursor; selections that only touch stay apart, as on
+            // wrapped rows of a line, where each row is a row of the rectangle
             var end = group_start + 1;
             while (end < n) : (end += 1) {
                 const b = bounds[order[end]];
                 const joins = if (hi.right_of(lo))
-                    (if (b.hi.right_of(b.lo)) !b.lo.right_of(hi) else hi.right_of(b.lo))
+                    hi.right_of(b.lo)
                 else
                     b.lo.eql(lo);
                 if (!joins) break;
@@ -4816,7 +5541,9 @@ pub const Editor = struct {
         const primary = self.get_primary();
         self.selection_mode = .char;
         try self.send_editor_jump_source();
-        primary.cursor.move_abs(root, &self.view, @intCast(y), @intCast(x), self.metrics) catch return;
+        self.move_cursor_to_screen(root, &primary.cursor, y, x);
+        // placed by the mouse, not where moving up and down left it
+        primary.screen_x = null;
         self.collapse_cursors();
         self.clamp_mouse(root_mod.get_now());
         try self.send_editor_jump_destination();
@@ -4826,10 +5553,8 @@ pub const Editor = struct {
     }
 
     pub fn update_hover_pos(self: *Self, y: usize, x: usize) void {
-        const pos: HoverPos = .{
-            .row = self.view.row + y,
-            .col = self.view.col + x,
-        };
+        const at = self.screen_to_buffer(@intCast(y), @intCast(x));
+        const pos: HoverPos = .{ .row = at.row, .col = at.col };
         self.hover_pos = pos;
         if (self.last_hover_pos) |last| if (last.row == pos.row and last.col == pos.col)
             return;
@@ -4849,19 +5574,20 @@ pub const Editor = struct {
         const cell_h = self.scroll_cell_h();
         self.scroll_anim.fit(cell_h);
         if (self.scroll_anim.animating()) self.scroll_anim.update(now_us, cell_h);
-        if (!before.eql(self.scroll_anim.pos)) self.view.row = self.scroll_anim.pos.cell;
+        if (!before.eql(self.scroll_anim.pos)) self.set_top_row(self.scroll_anim.pos.cell);
         const hbefore = self.hscroll_anim.pos;
         const cell_w = self.scroll_cell_w();
         self.hscroll_anim.fit(cell_w);
         if (self.hscroll_anim.animating()) self.hscroll_anim.update(now_us, cell_w);
-        if (!hbefore.eql(self.hscroll_anim.pos)) self.view.col = self.hscroll_anim.pos.cell;
+        if (!hbefore.eql(self.hscroll_anim.pos) and self.wrap_map() == null) self.view.col = self.hscroll_anim.pos.cell;
     }
 
     pub fn update_scroll_dest_abs(self: *Self, dest: usize, now: std.Io.Timestamp) void {
-        const scroll_cursor_min_border_distance = Buffer.View.scroll_cursor_min_border_distance;
-        const root = self.buf_root() catch return;
-        const max_view = if (root.lines() <= scroll_cursor_min_border_distance) 0 else root.lines() - scroll_cursor_min_border_distance;
-        if (self.scroll_anim.pos.cell != self.view.row) self.scroll_anim.jump_to(.at(self.view.row));
+        _ = self.buf_root() catch return;
+        self.sync_scroll_to_wrap();
+        const max_view = self.max_view_row();
+        const top = self.top_row();
+        if (self.scroll_anim.pos.cell != top) self.scroll_anim.jump_to(.at(top));
         self.scroll_anim.glide_to(.at(@min(dest, max_view)), tui.scroll_animation_timing_at(now));
     }
 
@@ -4913,9 +5639,7 @@ pub const Editor = struct {
     }
 
     fn scroll_view_offset(self: *Self, offset: usize, now: std.Io.Timestamp) void {
-        const primary = self.get_primary();
-        const row = if (primary.cursor.row > offset) primary.cursor.row - offset else 0;
-        self.update_scroll_dest_abs(row, now);
+        self.update_scroll_dest_abs(self.primary_text_row() -| offset, now);
     }
 
     pub fn scroll_view_center(self: *Self, ctx: Context) Result {
@@ -4925,8 +5649,8 @@ pub const Editor = struct {
 
     pub fn scroll_view_center_cycle(self: *Self, ctx: Context) Result {
         const scroll_cursor_min_border_distance = Buffer.View.scroll_cursor_min_border_distance;
-        const cursor_row = self.get_primary().cursor.row;
         self.sync_scroll_anims();
+        const cursor_row = self.primary_text_row();
         const top = self.scroll_anim.dest().cell;
         return if (cursor_row <= top + scroll_cursor_min_border_distance)
             self.scroll_view_bottom(ctx)
@@ -5979,6 +6703,232 @@ pub const Editor = struct {
     }
     pub const move_up_meta: Meta = .{ .description = "Move cursor up", .arguments = &.{.integer} };
 
+    /// Up or down one screen row with wrapping, keeping the screen column
+    /// across rows of different widths, without wrapping one buffer line.
+    /// error.Stop on the first or last row.
+    pub const RowDirection = enum { up, down };
+
+    /// `selecting` moves the end of a selection: past the end of a row it
+    /// goes to the end of the row, after its last grapheme, see at_row_end
+    pub fn move_cursor_screen_row(self: *const Self, root: Buffer.Root, cursel: *CurSel, cursor: *Cursor, direction: RowDirection, selecting: bool) error{Stop}!void {
+        if (self.wrap_map() == null) return switch (direction) {
+            .up => cursor.move_up(root, self.metrics),
+            .down => cursor.move_down(root, self.metrics),
+        };
+        const rows = self.wrap_line_rows(cursor.row) catch return error.Stop;
+        const kept_sx: ?CurSel.ScreenX = if (cursel.screen_x) |sx| (if (sx.row == cursor.row and sx.col == cursor.col and sx.root == @intFromPtr(root)) sx else null) else null;
+        const kept: ?usize = if (kept_sx) |sx| sx.x else null;
+        // at the end of a row, selected to: the row before the one it begins
+        var k = wrap.row_of_col(rows, cursor.col);
+        if (kept_sx) |sx| if (sx.row_end and k > 0 and rows[k].begin_col == cursor.col) {
+            k -= 1;
+        };
+        const x = kept orelse rows[k].x + (cursor.col - rows[k].begin_col);
+        var line = cursor.row;
+        var other: ?[]const wrap.Row = null;
+        var to: usize = undefined;
+        switch (direction) {
+            .up => if (k > 0) {
+                to = k - 1;
+            } else if (line > 0) {
+                line -= 1;
+                other = self.wrap_line_rows(line) catch return error.Stop;
+                to = other.?.len - 1;
+            } else return error.Stop,
+            .down => if (k + 1 < rows.len) {
+                to = k + 1;
+            } else if (line + 1 < root.lines()) {
+                line += 1;
+                other = self.wrap_line_rows(line) catch return error.Stop;
+                to = 0;
+            } else return error.Stop,
+        }
+        const target_rows = other orelse rows;
+        const r = target_rows[to];
+        var col = r.begin_col + (x -| r.x);
+        // a column where the next row begins is on the next row: a cursor
+        // stays on the last grapheme of this one, the end of a selection
+        // after it
+        var row_end = false;
+        if (to + 1 < target_rows.len and col >= target_rows[to + 1].begin_col) {
+            col = if (selecting) target_rows[to + 1].begin_col else target_rows[to + 1].begin_col - 1;
+            row_end = selecting;
+        }
+        cursor.row = line;
+        cursor.col = col;
+        cursor.clamp_to_buffer(root, self.metrics);
+        cursor.target = cursor.col;
+        cursel.screen_x = .{ .x = x, .row = cursor.row, .col = cursor.col, .row_end = row_end, .root = @intFromPtr(root) };
+    }
+
+    /// Move or select `count` screen rows up or down, see move_cursor_screen_row:
+    /// past the first or last row to the beginning or end of the line
+    fn move_screen_rows(self: *Self, root: Buffer.Root, direction: RowDirection, selecting: bool, count: usize) void {
+        for (0..@max(count, 1)) |_| {
+            for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+                const cursor = if (selecting) &cursel.enable_selection().end else blk: {
+                    cursel.disable_selection();
+                    break :blk &cursel.cursor;
+                };
+                self.move_cursor_screen_row(root, cursel, cursor, direction, selecting) catch switch (direction) {
+                    .up => cursor.move_begin(),
+                    .down => cursor.move_end(root, self.metrics),
+                };
+                if (selecting) {
+                    cursel.cursor = cursor.*;
+                    cursel.check_selection();
+                }
+            };
+            self.collapse_cursors();
+        }
+    }
+
+    fn repeat_count(ctx: Context) usize {
+        var repeat: usize = 1;
+        _ = ctx.args.match(.{tp.extract(&repeat)}) catch false;
+        return repeat;
+    }
+
+    pub fn move_row_up(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_screen_rows(root, .up, false, repeat_count(ctx));
+        self.clamp(ctx.now);
+    }
+    pub const move_row_up_meta: Meta = .{ .description = "Move cursor up a screen row (by line without wrapping)", .arguments = &.{.integer} };
+
+    pub fn move_row_down(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_screen_rows(root, .down, false, repeat_count(ctx));
+        self.clamp(ctx.now);
+    }
+    pub const move_row_down_meta: Meta = .{ .description = "Move cursor down a screen row (by line without wrapping)", .arguments = &.{.integer} };
+
+    pub fn select_row_up(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_screen_rows(root, .up, true, repeat_count(ctx));
+        self.clamp(ctx.now);
+    }
+    pub const select_row_up_meta: Meta = .{ .description = "Select up a screen row (by line without wrapping)", .arguments = &.{.integer} };
+
+    pub fn select_row_down(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_screen_rows(root, .down, true, repeat_count(ctx));
+        self.clamp(ctx.now);
+    }
+    pub const select_row_down_meta: Meta = .{ .description = "Select down a screen row (by line without wrapping)", .arguments = &.{.integer} };
+
+    /// Where the screen row of `cursor` begins and ends with wrapping, null on
+    /// the first row (for the beginning) and the last row (for the end), which
+    /// are the beginning and end of the line
+    /// `row_end` for a cursor at the end of the row before, see at_row_end
+    fn screen_row_bounds(self: *const Self, cursor: Cursor, row_end: bool) ?struct { begin: ?usize, end: ?usize } {
+        if (self.wrap_map() == null) return null;
+        const rows = self.wrap_line_rows(cursor.row) catch return null;
+        var k = wrap.row_of_col(rows, cursor.col);
+        if (row_end and k > 0) k -= 1;
+        return .{
+            .begin = if (k > 0) rows[k].begin_col else null,
+            .end = if (k + 1 < rows.len) rows[k + 1].begin_col -| 1 else null,
+        };
+    }
+
+    /// To the beginning of the screen row, from there to the beginning of the
+    /// line, smart as smart_move_cursor_begin
+    fn move_cursor_row_begin(self: *const Self, root: Buffer.Root, cursor: *Cursor, row_end: bool) void {
+        if (self.screen_row_bounds(cursor.*, row_end)) |bounds| if (bounds.begin) |begin| if (cursor.col != begin) {
+            cursor.col = begin;
+            cursor.target = begin;
+            return;
+        };
+        smart_move_cursor_begin(root, cursor, self.metrics) catch {};
+    }
+
+    /// To the end of the screen row, the last column on it, from there to the
+    /// end of the line
+    fn move_cursor_row_end(self: *const Self, root: Buffer.Root, cursor: *Cursor, row_end: bool) void {
+        if (self.screen_row_bounds(cursor.*, row_end)) |bounds| if (bounds.end) |end| {
+            // the beginning of the last grapheme of the row, which can be wide
+            var last = cursor.*;
+            last.col = end;
+            last.clamp_to_buffer(root, self.metrics);
+            if (cursor.col < last.col) {
+                cursor.col = last.col;
+                cursor.target = cursor.col;
+                return;
+            }
+        };
+        move_cursor_end(root, cursor, self.metrics) catch {};
+    }
+
+    /// Extend the selection of `cursel`, to `cursor`, to the end of its
+    /// screen row, after its last grapheme, which is where the next row
+    /// begins; from there to the end of the line
+    /// `was_at_row_end` for a selection already there, see at_row_end
+    fn select_row_end_cursor(self: *const Self, root: Buffer.Root, cursel: *CurSel, cursor: *Cursor, was_at_row_end: bool) void {
+        if (self.wrap_map() != null) if (self.wrap_line_rows(cursor.row)) |rows| {
+            const k = wrap.row_of_col(rows, cursor.col);
+            if (!was_at_row_end and k + 1 < rows.len) {
+                cursor.col = rows[k + 1].begin_col;
+                cursor.target = cursor.col;
+                // up and down go on from the end of this row
+                cursel.screen_x = .{ .x = rows[k].x + (cursor.col - rows[k].begin_col), .row = cursor.row, .col = cursor.col, .row_end = true, .root = @intFromPtr(root) };
+                return;
+            }
+        } else |_| {};
+        move_cursor_end(root, cursor, self.metrics) catch {};
+    }
+
+    fn move_row_bounds(self: *Self, root: Buffer.Root, side: enum { begin, end }, selecting: bool) void {
+        for (self.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
+            // on the row it is shown on
+            const row_end = self.at_row_end(cursel);
+            // moved otherwise than by screen rows: what they kept is gone,
+            // a selection to the end of the row keeps it anew
+            cursel.screen_x = null;
+            const cursor = if (selecting) &cursel.enable_selection().end else blk: {
+                cursel.disable_selection();
+                break :blk &cursel.cursor;
+            };
+            switch (side) {
+                .begin => self.move_cursor_row_begin(root, cursor, row_end),
+                .end => if (selecting) self.select_row_end_cursor(root, cursel, cursor, row_end) else self.move_cursor_row_end(root, cursor, row_end),
+            }
+            if (selecting) {
+                cursel.cursor = cursor.*;
+                cursel.check_selection();
+            }
+        };
+        self.collapse_cursors();
+    }
+
+    pub fn smart_move_row_begin(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_row_bounds(root, .begin, false);
+        self.clamp(ctx.now);
+    }
+    pub const smart_move_row_begin_meta: Meta = .{ .description = "Move cursor to beginning of screen row, then of line (smart)" };
+
+    pub fn move_row_end(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_row_bounds(root, .end, false);
+        self.clamp(ctx.now);
+    }
+    pub const move_row_end_meta: Meta = .{ .description = "Move cursor to end of screen row, then of line" };
+
+    pub fn smart_select_row_begin(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_row_bounds(root, .begin, true);
+        self.clamp(ctx.now);
+    }
+    pub const smart_select_row_begin_meta: Meta = .{ .description = "Select to beginning of screen row, then of line (smart)" };
+
+    pub fn select_row_end(self: *Self, ctx: Context) Result {
+        const root = try self.buf_root();
+        self.move_row_bounds(root, .end, true);
+        self.clamp(ctx.now);
+    }
+    pub const select_row_end_meta: Meta = .{ .description = "Select to end of screen row, then of line" };
+
     pub fn add_cursor_up(self: *Self, ctx: Context) Result {
         const root = try self.buf_root();
         var repeat: usize = 1;
@@ -6637,11 +7587,15 @@ pub const Editor = struct {
     }
 
     pub fn move_scroll_page_up(self: *Self, ctx: Context) Result {
-        if (self.screen_cursor(&self.get_primary().cursor)) |cursor| {
+        if (self.get_primary_scr()) |cursor| {
             const root = try self.buf_root();
-            self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view) catch {};
-            const new_cursor_row = self.get_primary().cursor.row;
-            self.update_scroll_dest_abs(if (cursor.row > new_cursor_row) 0 else new_cursor_row - cursor.row, ctx.now);
+            // by screen rows with wrapping
+            if (self.wrap_map() != null)
+                self.move_screen_rows(root, .up, false, self.view.rows)
+            else
+                self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view) catch {};
+            // the cursor, moved, stays in its screen row
+            self.update_scroll_dest_abs(self.primary_text_row() -| cursor.row, ctx.now);
         } else {
             return self.move_page_up(ctx);
         }
@@ -6649,11 +7603,15 @@ pub const Editor = struct {
     pub const move_scroll_page_up_meta: Meta = .{ .description = "Move and scroll page up" };
 
     pub fn move_scroll_page_down(self: *Self, ctx: Context) Result {
-        if (self.screen_cursor(&self.get_primary().cursor)) |cursor| {
+        if (self.get_primary_scr()) |cursor| {
             const root = try self.buf_root();
-            self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view) catch {};
-            const new_cursor_row = self.get_primary().cursor.row;
-            self.update_scroll_dest_abs(if (cursor.row > new_cursor_row) 0 else new_cursor_row - cursor.row, ctx.now);
+            // by screen rows with wrapping
+            if (self.wrap_map() != null)
+                self.move_screen_rows(root, .down, false, self.view.rows)
+            else
+                self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view) catch {};
+            // the cursor, moved, stays in its screen row
+            self.update_scroll_dest_abs(self.primary_text_row() -| cursor.row, ctx.now);
         } else {
             return self.move_page_down(ctx);
         }
@@ -6661,11 +7619,15 @@ pub const Editor = struct {
     pub const move_scroll_page_down_meta: Meta = .{ .description = "Move and scroll page down" };
 
     pub fn move_scroll_half_page_up(self: *Self, ctx: Context) Result {
-        if (self.screen_cursor(&self.get_primary().cursor)) |cursor| {
+        if (self.get_primary_scr()) |cursor| {
             const root = try self.buf_root();
-            self.with_cursors_and_view_const(root, move_cursor_half_page_up, &self.view) catch {};
-            const new_cursor_row = self.get_primary().cursor.row;
-            self.update_scroll_dest_abs(if (cursor.row > new_cursor_row) 0 else new_cursor_row - cursor.row, ctx.now);
+            // by screen rows with wrapping
+            if (self.wrap_map() != null)
+                self.move_screen_rows(root, .up, false, self.view.rows / 2)
+            else
+                self.with_cursors_and_view_const(root, move_cursor_half_page_up, &self.view) catch {};
+            // the cursor, moved, stays in its screen row
+            self.update_scroll_dest_abs(self.primary_text_row() -| cursor.row, ctx.now);
         } else {
             return self.move_half_page_up(ctx);
         }
@@ -6673,11 +7635,15 @@ pub const Editor = struct {
     pub const move_scroll_half_page_up_meta: Meta = .{ .description = "Move and scroll half a page up" };
 
     pub fn move_scroll_half_page_down(self: *Self, ctx: Context) Result {
-        if (self.screen_cursor(&self.get_primary().cursor)) |cursor| {
+        if (self.get_primary_scr()) |cursor| {
             const root = try self.buf_root();
-            self.with_cursors_and_view_const(root, move_cursor_half_page_down, &self.view) catch {};
-            const new_cursor_row = self.get_primary().cursor.row;
-            self.update_scroll_dest_abs(if (cursor.row > new_cursor_row) 0 else new_cursor_row - cursor.row, ctx.now);
+            // by screen rows with wrapping
+            if (self.wrap_map() != null)
+                self.move_screen_rows(root, .down, false, self.view.rows / 2)
+            else
+                self.with_cursors_and_view_const(root, move_cursor_half_page_down, &self.view) catch {};
+            // the cursor, moved, stays in its screen row
+            self.update_scroll_dest_abs(self.primary_text_row() -| cursor.row, ctx.now);
         } else {
             return self.move_half_page_down(ctx);
         }
@@ -6708,7 +7674,11 @@ pub const Editor = struct {
     pub fn move_page_up(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .up, false, self.view.rows)
+        else
+            try self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view);
         self.clamp(ctx.now);
     }
     pub const move_page_up_meta: Meta = .{ .description = "Move cursor page up" };
@@ -6716,7 +7686,11 @@ pub const Editor = struct {
     pub fn move_page_down(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .down, false, self.view.rows)
+        else
+            try self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -6725,7 +7699,11 @@ pub const Editor = struct {
     pub fn move_half_page_up(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .up, false, self.view.rows)
+        else
+            try self.with_cursors_and_view_const(root, move_cursor_page_up, &self.view);
         self.clamp(ctx.now);
     }
     pub const move_half_page_up_meta: Meta = .{ .description = "Move cursor half a page up" };
@@ -6733,7 +7711,11 @@ pub const Editor = struct {
     pub fn move_half_page_down(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .down, false, self.view.rows)
+        else
+            try self.with_cursors_and_view_const(root, move_cursor_page_down, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -6978,7 +7960,11 @@ pub const Editor = struct {
     pub fn select_page_up(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_selections_and_view_const(root, move_cursor_page_up, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .up, true, self.view.rows)
+        else
+            try self.with_selections_and_view_const(root, move_cursor_page_up, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -6987,7 +7973,11 @@ pub const Editor = struct {
     pub fn select_page_down(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_selections_and_view_const(root, move_cursor_page_down, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .down, true, self.view.rows)
+        else
+            try self.with_selections_and_view_const(root, move_cursor_page_down, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -6996,7 +7986,11 @@ pub const Editor = struct {
     pub fn select_half_page_up(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_selections_and_view_const(root, move_cursor_half_page_up, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .up, true, self.view.rows / 2)
+        else
+            try self.with_selections_and_view_const(root, move_cursor_half_page_up, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -7005,7 +7999,11 @@ pub const Editor = struct {
     pub fn select_half_page_down(self: *Self, ctx: Context) Result {
         try self.send_editor_jump_source();
         const root = try self.buf_root();
-        try self.with_selections_and_view_const(root, move_cursor_half_page_down, &self.view);
+        // by screen rows with wrapping
+        if (self.wrap_map() != null)
+            self.move_screen_rows(root, .down, true, self.view.rows / 2)
+        else
+            try self.with_selections_and_view_const(root, move_cursor_half_page_down, &self.view);
         self.clamp(ctx.now);
         try self.send_editor_jump_destination();
     }
@@ -8851,7 +9849,7 @@ pub const Editor = struct {
             primary.selection = sel;
             try self.focus_selection();
         }
-        if (self.view.is_visible(&primary.cursor))
+        if (self.screen_cursor(&primary.cursor) != null)
             self.clamp(ctx.now)
         else
             try self.scroll_view_center(.empty_from(ctx));
@@ -8875,7 +9873,11 @@ pub const Editor = struct {
     }
     pub const focus_on_range_meta: Meta = .{ .arguments = &.{ .integer, .integer, .integer, .integer } };
 
-    fn scroll_rows_to_center(self: *Self, first_row: usize, last_row: usize, now: std.Io.Timestamp) void {
+    /// Scroll buffer lines `first_line` to `last_line` to the middle of the view
+    fn scroll_rows_to_center(self: *Self, first_line: usize, last_line: usize, now: std.Io.Timestamp) void {
+        // the rows of the whole text, see top_row
+        const first_row = self.text_row_of_line(first_line);
+        const last_row = self.text_row_of_line(last_line + 1) -| 1;
         const range_height = last_row -| first_row + 1;
         const view_height = self.view.rows;
         const scroll_cursor_min_border_distance = Buffer.View.scroll_cursor_min_border_distance;
@@ -8921,18 +9923,17 @@ pub const Editor = struct {
         primary.selection = sel;
         const cursor = sel.end;
         primary.cursor = cursor;
-        const range_height = @max(sel.begin.row, sel.end.row) - @min(sel.begin.row, sel.end.row) + 1;
+        // the rows of the whole text, see top_row
+        const begin_row = self.text_row_of(sel.begin);
+        const end_row = self.text_row_of(sel.end);
+        const range_height = @max(begin_row, end_row) - @min(begin_row, end_row) + 1;
         const view_height = self.view.rows;
         const scroll_cursor_min_border_distance = Buffer.View.scroll_cursor_min_border_distance;
         const offset = if (range_height > view_height - @min(view_height, scroll_cursor_min_border_distance * 2))
             scroll_cursor_min_border_distance
         else
             (view_height / 2) - (range_height / 2);
-        const row = if (cursor.row > offset)
-            cursor.row - offset
-        else
-            0;
-        self.update_scroll_dest_abs(row, ctx.now);
+        self.update_scroll_dest_abs(end_row -| offset, ctx.now);
     }
     pub const select_range_meta: Meta = .{ .arguments = &.{ .integer, .integer, .integer, .integer } };
 
@@ -8965,7 +9966,7 @@ pub const Editor = struct {
         const eol_mode = self.buf_eol_mode() catch return;
         const primary = self.get_primary();
         primary.cursor = root.byte_offset_to_line_and_col(offset, self.metrics, eol_mode);
-        if (self.view.is_visible(&primary.cursor))
+        if (self.screen_cursor(&primary.cursor) != null)
             self.clamp(ctx.now)
         else
             try self.scroll_view_center(.empty_from(ctx));
@@ -9640,9 +10641,8 @@ pub const Editor = struct {
     pub const send_language_server_settings_meta: Meta = .{ .description = "Language: Send settings to language server" };
 
     pub fn hover_at_abs(self: *Self, y: usize, x: usize) Result {
-        const row: usize = self.view.row + y;
-        const col: usize = self.view.col + x;
-        return self.hover_at(row, col);
+        const pos = self.screen_to_buffer(@intCast(y), @intCast(x));
+        return self.hover_at(pos.row, pos.col);
     }
 
     pub fn hover_at(self: *Self, row: usize, col: usize) Result {
@@ -10554,6 +11554,7 @@ pub const Editor = struct {
     // exports for unittests
     pub const test_internal = struct {
         pub const compute_jump_labels = private.compute_jump_labels;
+        pub const position_after_edits = private.position_after_edits;
         pub const CompletionRequest = private.CompletionRequest;
         pub const CompletionState = private.CompletionState;
         pub const CompletionItemSource = private.CompletionItemSource;
@@ -10934,6 +11935,9 @@ pub const EditorWidget = struct {
             return false;
         } else if (try m.match(.{ "whitespace_mode", tp.extract(&whitespace_mode) })) {
             self.editor.render_whitespace = whitespace_mode;
+        } else if (try m.match(.{ "wrap_lines", tp.any })) {
+            self.editor.sync_scroll_to_wrap();
+            tui.need_render(@src());
         } else {
             return false;
         }
@@ -11116,9 +12120,9 @@ pub const EditorWidget = struct {
         self.right_press_cell = coord.to_cell(self.editor.content_geometry());
         // dragging selects a rectangle from here
         const y_, const x_ = self.mouse_pos_abs(coord);
-        self.editor.rectangle_anchor = if (y_ >= 0 and x_ >= 0) .{
-            .row = self.editor.view.row + @as(usize, @intCast(y_)),
-            .col = self.editor.view.col + @as(usize, @intCast(x_)),
+        self.editor.rectangle_anchor = if (y_ >= 0 and x_ >= 0) blk: {
+            const pos = self.editor.screen_to_buffer(y_, x_);
+            break :blk .{ .row = pos.row, .col = pos.col, .x = @intCast(x_) };
         } else null;
         // with the modifier of alternate clicks, the rectangle is added to the cursors
         self.editor.keep_rectangle_base(actions.alt_click) catch {};

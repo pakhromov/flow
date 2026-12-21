@@ -58,6 +58,8 @@ pub const exports = struct {
     pub const info_history = @import("info_history.zig");
     pub const link_dispatch = @import("link_dispatch.zig");
     pub const CompletionProviders = @import("CompletionProviders.zig");
+    pub const TextLayout = @import("TextLayout.zig");
+    pub const WrapMap = @import("WrapMap.zig");
 };
 
 const Allocator = std.mem.Allocator;
@@ -2513,6 +2515,16 @@ const cmds = struct {
         self.logger.print("whitespace rendering {t}", .{self.config_.whitespace_mode});
     }
     pub const toggle_whitespace_mode_meta: Meta = .{ .description = "Next whitespace mode" };
+
+    pub fn toggle_wrap_lines(self: *Self, _: Ctx) Result {
+        self.config_.wrap_lines = !self.config_.wrap_lines;
+        try save_config();
+        var buf: [32]u8 = undefined;
+        const m = try tp.message.fmtbuf(&buf, .{ "wrap_lines", self.config_.wrap_lines });
+        _ = try self.send_widgets(tp.self_pid(), m);
+        self.logger.print("soft wrapping {s}", .{if (self.config_.wrap_lines) "enabled" else "disabled"});
+    }
+    pub const toggle_wrap_lines_meta: Meta = .{ .description = "Toggle soft wrapping of long lines" };
 
     pub fn toggle_highlight_columns(self: *Self, _: Ctx) Result {
         defer self.logger.print("highlight columns {s}", .{if (self.highlight_columns_.len > 0) "enabled" else "disabled"});

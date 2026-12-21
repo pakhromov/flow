@@ -55,7 +55,7 @@ threadlocal var max_description: usize = 0;
 pub fn init(self: *Type) error{ Stop, OutOfMemory }!void {
     self.value.editor = tui.get_active_editor() orelse return error.Stop;
     try self.value.commands.init(self);
-    self.value.view = self.value.editor.view;
+    self.value.view = self.value.editor.view_position();
     self.value.editor.cursor_focus_override = true;
 }
 
@@ -153,8 +153,8 @@ fn get_query_text(self: *Type, cursor: ed.Cursor, allocator: std.mem.Allocator) 
 fn maybe_cancel(self: *Type, cursor: Buffer.Cursor) bool {
     if (self.value.cursor.row != cursor.row or
         self.value.cursor.col > cursor.col or
-        self.value.view.row != self.value.editor.view.row or
-        self.value.view.col != self.value.editor.view.col)
+        self.value.view.row != self.value.editor.view_position().row or
+        self.value.view.col != self.value.editor.view_position().col)
     {
         tp.self_pid().send(.{ "cmd", "palette_menu_cancel" }) catch |e| self.logger.err(module_name, e);
         return true;
@@ -523,7 +523,7 @@ pub fn updated(self: *Type, button_: ?*Type.ButtonType) !void {
         .panel => try show_info_panel(self.allocator, mv, values),
     }
     if (mv.get_active_editor()) |editor|
-        self.value.view = editor.view;
+        self.value.view = editor.view_position();
 }
 
 pub fn show_info_panel(allocator: std.mem.Allocator, mv: anytype, values: Values) !void {
