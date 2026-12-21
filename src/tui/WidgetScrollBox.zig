@@ -34,9 +34,18 @@ region_h_px: i32 = 0,
 content_cells: usize = 0,
 scroll_px: i32 = 0,
 scroll_dest_px: i32 = 0,
-animation_step: i32 = 0,
+/// pixels per second towards scroll_dest_px
+animation_speed: f64 = 0,
 animation_lag: f64 = 0,
 animation_last_time: i64 = 0,
+/// where the animation is, with the fraction of a pixel scroll_px leaves out
+animation_pos: f64 = 0,
+/// the scroll_px it last set, which something else changed when it differs
+animation_px: i32 = 0,
+/// when it last moved, in microseconds
+animation_tick: i64 = 0,
+/// the scroll_px of the last frame drawn
+drawn_px: i32 = 0,
 drag_anchor_px: ?i32 = null,
 drag_origin_px: i32 = 0,
 user_scrolled: bool = false,
@@ -47,6 +56,12 @@ fade: EdgeFade = .{},
 z_index: ?Layer.Level = null,
 layout_override: ?Widget.Layout = null,
 inset: Inset = .{},
+/// the cells to show before and after the widget that follow brings into
+/// view, as the opaque part of the view, see scroll_into_view
+follow_margin: Inset = .{},
+/// pixels per second that follow scrolls at, whatever the distance and the
+/// time since the last scroll; null for the speed of any other scroll
+follow_speed: ?f64 = null,
 
 pub const Inset = struct {
     head: usize = 0,
@@ -176,8 +191,11 @@ pub fn handle_resize(self: *Self, box_: Widget.Box) void {
     self.layer.z_index = self.z();
     // only the destination is a whole cell in the terminal: rounding the
     // position too would undo the steps of an animation towards the end
+    const idle = self.scroll_px == self.scroll_dest_px;
     self.scroll_px = std.math.clamp(self.scroll_px, 0, self.max_scroll_px());
     self.scroll_dest_px = self.clamp_scroll(self.scroll_dest_px);
+    // not animating, it goes to where it is kept now without an animation
+    if (idle) self.scroll_px = self.scroll_dest_px;
     self.layout_inner();
 }
 
@@ -256,18 +274,40 @@ fn clamp_scroll(self: *const Self, px: i32) i32 {
     return v;
 }
 
-pub fn scroll_to_px(self: *Self, px: i32) void {
+/// What the speed of an animation to a position is taken from: the
+/// position, the one asked for before it is kept within the content, so
+/// that a scroll cut short at an end of it goes as fast as the others, or
+/// a speed of its own in pixels per second
+pub const SpeedFrom = union(enum) { destination, request, fixed: f64 };
+
+pub fn scroll_to_px(self: *Self, px: i32, speed_from: SpeedFrom) void {
     const v = self.clamp_scroll(px);
     // the same destination, as at the ends of the content, keeps the running
     // animation, starting it again would slow it down near its end
     if (v == self.scroll_dest_px) return;
+    const now = root_mod.get_now().toMicroseconds();
+    // the running animation up to now, as it was going, before it changes
+    if (self.scroll_px != self.scroll_dest_px) self.advance(now);
     const moving = self.scroll_px != self.scroll_dest_px;
     const same_direction = (v > self.scroll_px) == (self.scroll_dest_px > self.scroll_px);
-    const step = self.animation_step;
+    const speed = self.animation_speed;
     self.scroll_dest_px = v;
-    self.update_animation_step();
-    // a destination further on in the same direction does not slow it down either
-    if (moving and same_direction) self.animation_step = @max(self.animation_step, step);
+    self.update_animation_speed(switch (speed_from) {
+        .destination, .fixed => v,
+        .request => px,
+    });
+    // a destination further on in the same direction does not slow it down
+    // either, but a speed of its own is always that speed
+    if (speed_from == .fixed)
+        self.animation_speed = speed_from.fixed
+    else if (moving and same_direction)
+        self.animation_speed = @max(self.animation_speed, speed);
+    // from here, now
+    if (!moving) {
+        self.animation_pos = @floatFromInt(self.scroll_px);
+        self.animation_px = self.scroll_px;
+        self.animation_tick = now;
+    }
     tui.need_render(@src());
 }
 
@@ -286,30 +326,45 @@ fn animation_lag_bounds() struct { f64, f64 } {
     return .{ @max(min_ms * 0.001, 0.001), @max(max_ms * 0.001, 0.001) };
 }
 
-fn update_animation_step(self: *Self) void {
+/// The speed to go from where it is to `target` in the time since the last
+/// scroll, within the lag bounds
+fn update_animation_speed(self: *Self, target: i32) void {
     const now = root_mod.get_now().toMicroseconds();
     const min_lag, const max_lag = animation_lag_bounds();
     const elapsed: f64 = @as(f64, @floatFromInt(now - self.animation_last_time)) / std.time.us_per_s;
     self.animation_lag = @max(@min(elapsed, max_lag), min_lag);
     self.animation_last_time = now;
 
-    const distance: f64 = @floatFromInt(@abs(self.scroll_dest_px - self.scroll_px));
-    const frame_time: f64 = @floatFromInt(@max(1, tui.get_frame_time()));
-    const step_frames = @max(1.0, self.animation_lag * std.time.us_per_s / frame_time);
-    self.animation_step = @intFromFloat(@max(1.0, distance / step_frames));
+    const distance: f64 = @floatFromInt(@abs(target - self.scroll_px));
+    self.animation_speed = distance / self.animation_lag;
 }
 
 fn update_scroll(self: *Self) bool {
+    if (self.scroll_px == self.scroll_dest_px) return false;
+    self.advance(root_mod.get_now().toMicroseconds());
+    return self.scroll_px != self.scroll_dest_px;
+}
+
+/// Move towards the destination as far as the speed goes from the last move
+/// to `now`, whatever the frame rate, keeping the fraction of a pixel; with
+/// no speed, there at once
+fn advance(self: *Self, now: i64) void {
     const dest = self.scroll_dest_px;
-    if (self.scroll_px == dest) return false;
-    const step = @max(1, self.animation_step);
-    const next = if (self.scroll_px < dest)
-        @min(dest, self.scroll_px + step)
+    // moved by something else, as a resize keeping it within the content
+    if (self.scroll_px != self.animation_px) self.animation_pos = @floatFromInt(self.scroll_px);
+    const elapsed: f64 = @as(f64, @floatFromInt(@max(0, now - self.animation_tick))) / std.time.us_per_s;
+    self.animation_tick = now;
+    const distance = self.animation_speed * elapsed;
+    const target: f64 = @floatFromInt(dest);
+    self.animation_pos = if (self.animation_speed <= 0)
+        target
+    else if (self.animation_pos < target)
+        @min(target, self.animation_pos + distance)
     else
-        @max(dest, self.scroll_px - step);
-    self.scroll_px = next;
+        @max(target, self.animation_pos - distance);
+    self.scroll_px = if (self.animation_pos == target) dest else @intFromFloat(@floor(self.animation_pos));
+    self.animation_px = self.scroll_px;
     self.layout_inner();
-    return self.scroll_px != dest;
 }
 
 pub fn clipped_head(self: *const Self) bool {
@@ -330,7 +385,7 @@ fn submit_fade(self: *Self, z_index: Layer.Level) void {
 
 pub fn scroll_by_px(self: *Self, delta: i32) void {
     self.user_scrolled = true;
-    self.scroll_to_px(self.scroll_px + delta);
+    self.scroll_to_px(self.scroll_px + delta, .destination);
 }
 
 pub fn is_drag_scrolling(self: *const Self) bool {
@@ -368,6 +423,9 @@ pub fn scroll_cells(self: *const Self) i32 {
     return @divFloor(self.scroll_px, self.cell_a());
 }
 
+/// Scroll so that `w` shows in full, with follow_margin cells before and
+/// after it, which are not needed at the ends of the content; without them
+/// when they do not fit, from its start when it does not fit either
 pub fn scroll_into_view(self: *Self, w: Widget) void {
     const cell = self.cell_a();
     const start_cells: i32, const len_cells: i32 = switch (self.direction) {
@@ -378,9 +436,19 @@ pub fn scroll_into_view(self: *Self, w: Widget) void {
     const end = start + len_cells * cell;
     const view = self.viewport_px();
     const from = self.scroll_dest_px;
-    if (end - start >= view) return self.scroll_to_px(start);
-    if (start < from) return self.scroll_to_px(start);
-    if (end > from + view) return self.scroll_to_px(end - view);
+    const before: i32 = @intCast(self.follow_margin.head);
+    const after: i32 = @intCast(self.follow_margin.tail);
+    const speed: SpeedFrom = if (self.follow_speed) |px_per_s| .{ .fixed = px_per_s } else .destination;
+    const margin_start = @max(0, start - before * cell);
+    const margin_end = @min(self.content_px(), end + after * cell);
+    if (margin_end - margin_start <= view) {
+        if (margin_start < from) return self.scroll_to_px(margin_start, speed);
+        if (margin_end > from + view) return self.scroll_to_px(margin_end - view, speed);
+        return;
+    }
+    if (end - start >= view) return self.scroll_to_px(start, speed);
+    if (start < from) return self.scroll_to_px(start, speed);
+    if (end > from + view) return self.scroll_to_px(end - view, speed);
 }
 
 fn update_view(self: *Self) void {
@@ -405,10 +473,11 @@ pub fn render(self: *Self, theme: *const Widget.Theme) bool {
         }
     }
 
-    const scroll_before = self.scroll_px;
     const animating = self.update_scroll();
-    // the content moved under the mouse, which does not move: what it is over changed
-    if (self.scroll_px != scroll_before) tui.refresh_hover(@src());
+    // the content moved under the mouse, which does not move, since the last
+    // frame, here or as an animation changed course: what it is over changed
+    if (self.scroll_px != self.drawn_px) tui.refresh_hover(@src());
+    self.drawn_px = self.scroll_px;
 
     const ox, const oy = self.origin_px();
     if (ox != self.layer.origin_px_x or oy != self.layer.origin_px_y) self.layout_inner();

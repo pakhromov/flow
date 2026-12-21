@@ -49,6 +49,17 @@ pub const Content = struct {
     label: []const u8,
     indicator: Indicator = .clean,
     hover_action: enum { close, save } = .close,
+    /// the indicator, and the close or save icon on hover, see
+    /// Style.show_indicators: without them no column, gap or click target
+    slot: bool = true,
+    /// the left and right separators of the tab, see Style.tab_mode and
+    /// Style.first_tab_left_separator
+    left_cap: bool = true,
+    right_cap: bool = true,
+    /// columns left free at the start, for a shared separator the tab draws there
+    left_space: usize = 0,
+    /// all of the tab in the colors of its mode, see Style.tab_mode "shared"
+    own_fill: bool = false,
 };
 
 pub const Hit = struct {
@@ -57,6 +68,9 @@ pub const Hit = struct {
 };
 
 const Mode = enum { selected, active, inactive, unfocused_active, unfocused_inactive };
+
+/// the colors of a tab in a state that has its own, see Style.dirty_fg
+const StateColors = struct { fg: ?Tabs.colors = null, bg: ?Tabs.colors = null };
 
 pub fn render(plane: *Plane, s: *const Style, theme: *const Widget.Theme, state: State, c: Content) Hit {
     const mode: Mode = if (state.hover or state.dragging)
@@ -69,15 +83,30 @@ pub fn render(plane: *Plane, s: *const Style, theme: *const Widget.Theme, state:
     plane.erase();
     plane.home();
     fill(plane, s.inactive_fg, s.inactive_bg, theme);
-    switch (mode) {
+    if (c.own_fill) switch (mode) {
+        .selected => fill(plane, s.selected_fg, s.selected_bg, theme),
+        .active => fill(plane, s.active_fg, s.active_bg, theme),
+        .inactive => {},
+        .unfocused_active => fill(plane, s.unfocused_active_fg, s.unfocused_active_bg, theme),
+        .unfocused_inactive => fill(plane, s.unfocused_inactive_fg, s.unfocused_inactive_bg, theme),
+    } else switch (mode) {
         .selected => if (state.active) fill(plane, s.selected_fg, s.selected_bg, theme),
         .active, .unfocused_active => fill(plane, s.active_fg, s.active_bg, theme),
         .inactive, .unfocused_inactive => {},
     }
+    // the colors of the state of the buffer go over those of the mode
+    const state_colors: StateColors = switch (c.indicator) {
+        .dirty => .{ .fg = s.dirty_fg, .bg = s.dirty_bg },
+        .changed_on_disk => .{ .fg = s.changed_on_disk_fg, .bg = s.changed_on_disk_bg },
+        .deleted_on_disk => .{ .fg = s.deleted_on_disk_fg, .bg = s.deleted_on_disk_bg },
+        else => .{},
+    };
+    if (state_colors.bg) |bg| fill(plane, state_colors.fg orelse s.inactive_fg, bg, theme);
+    plane.cursor_move_yx(0, @intCast(c.left_space));
     const corner_bg: Tabs.GlyphBackground = if (state.dragging) .transparent else .normal;
     const hover = state.hover and !state.dragging;
     return switch (mode) {
-        inline else => |m| render_mode(m, plane, s, theme, corner_bg, hover, c),
+        inline else => |m| render_mode(m, plane, s, theme, corner_bg, hover, state_colors, c),
     };
 }
 
@@ -106,26 +135,34 @@ fn render_mode(
     theme: *const Widget.Theme,
     corner_bg: Tabs.GlyphBackground,
     hover: bool,
+    state_colors: StateColors,
     c: Content,
 ) Hit {
     const p = @tagName(mode);
+    // a separator drawn in the color of the tab, its shape in the glyph or
+    // around it, takes the color of the state with it
+    const mode_bg: Tabs.colors = @field(s, p ++ "_bg");
+    const left_fg: Tabs.colors = @field(s, p ++ "_left_fg");
+    const left_bg: Tabs.colors = @field(s, p ++ "_left_bg");
+    const right_fg: Tabs.colors = @field(s, p ++ "_right_fg");
+    const right_bg: Tabs.colors = @field(s, p ++ "_right_bg");
     plane.set_style(.{
-        .fg = @field(s, p ++ "_left_fg").from_theme(theme),
-        .bg = @field(s, p ++ "_left_bg").from_theme(theme),
+        .fg = (if (left_fg == mode_bg) state_colors.bg orelse left_fg else left_fg).from_theme(theme),
+        .bg = (if (left_bg == mode_bg) state_colors.bg orelse left_bg else left_bg).from_theme(theme),
     });
-    put_glyph(plane, @field(s, p ++ "_left"), @field(s, p ++ "_left_fg_transparent"), corner_bg);
+    if (c.left_cap) put_glyph(plane, @field(s, p ++ "_left"), @field(s, p ++ "_left_fg_transparent"), corner_bg);
 
-    const fg = @field(s, p ++ "_fg").from_theme(theme);
-    plane.set_base_style(.{ .fg = theme.editor.fg, .bg = @field(s, p ++ "_bg").from_theme(theme) });
+    const fg = (state_colors.fg orelse @field(s, p ++ "_fg")).from_theme(theme);
+    plane.set_base_style(.{ .fg = theme.editor.fg, .bg = (state_colors.bg orelse mode_bg).from_theme(theme) });
     plane.set_style(.{ .fg = fg });
     const hit = render_content(plane, s, theme, hover, fg, c);
 
     plane.set_base_style(theme.editor);
     plane.set_style(.{
-        .fg = @field(s, p ++ "_right_fg").from_theme(theme),
-        .bg = @field(s, p ++ "_right_bg").from_theme(theme),
+        .fg = (if (right_fg == mode_bg) state_colors.bg orelse right_fg else right_fg).from_theme(theme),
+        .bg = (if (right_bg == mode_bg) state_colors.bg orelse right_bg else right_bg).from_theme(theme),
     });
-    put_glyph(plane, @field(s, p ++ "_right"), @field(s, p ++ "_right_fg_transparent"), corner_bg);
+    if (c.right_cap) put_glyph(plane, @field(s, p ++ "_right"), @field(s, p ++ "_right_fg_transparent"), corner_bg);
     return hit;
 }
 
@@ -141,6 +178,13 @@ fn render_content(plane: *Plane, s: *const Style, theme: *const Widget.Theme, ho
         _ = plane.putstr("  ") catch {};
     }
     _ = plane.putstr(c.label) catch {};
+    if (c.slot) render_slot(plane, s, theme, hover, c, &hit);
+    plane.set_style(.{ .fg = fg });
+    render_padding(plane, s, .right);
+    return hit;
+}
+
+fn render_slot(plane: *Plane, s: *const Style, theme: *const Widget.Theme, hover: bool, c: Content, hit: *Hit) void {
     _ = plane.putstr(" ") catch {};
     if (hover) switch (c.hover_action) {
         .save => {
@@ -160,9 +204,6 @@ fn render_content(plane: *Plane, s: *const Style, theme: *const Widget.Theme, ho
             plane.set_style(.{ .fg = color.from_theme(theme) });
         put_glyph(plane, indicator.glyph, indicator.transparent, .normal);
     }
-    plane.set_style(.{ .fg = fg });
-    render_padding(plane, s, .right);
-    return hit;
 }
 
 fn render_padding(plane: *Plane, s: *const Style, side: enum { left, right }) void {

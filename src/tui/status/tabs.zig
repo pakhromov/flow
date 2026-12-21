@@ -18,6 +18,7 @@ const WidgetList = @import("../WidgetList.zig");
 const WidgetScrollBox = @import("../WidgetScrollBox.zig");
 const Button = @import("../Button.zig");
 const MenuButton = @import("../MenuButton.zig");
+const NewTabButton = @import("../NewTabButton.zig");
 const main_menu = @import("../menu/Main.zig");
 const Menu = @import("../Menu.zig");
 const tab_render = @import("../tab_render.zig");
@@ -69,7 +70,47 @@ const @"style.config" = struct {
     save_icon: []const u8 = "󰆓",
     save_icon_fg: ?colors = null,
     save_icon_fg_transparent: bool = false,
+
+    /// the colors of a tab with unsaved changes, changed on disk or deleted
+    /// on disk, over those of an active, selected or unfocused tab, null to
+    /// keep them
+    dirty_fg: ?colors = null,
+    dirty_bg: ?colors = null,
+    changed_on_disk_fg: ?colors = null,
+    changed_on_disk_bg: ?colors = null,
+    deleted_on_disk_fg: ?colors = null,
+    deleted_on_disk_bg: ?colors = null,
     clipping_fade_cells: usize = 5,
+
+    /// where the button that opens a new tab goes: after the last tab of
+    /// every split, drawn as a selected tab, or in the right corner of the
+    /// tab bar, drawn as the menu button
+    new_tab_button: NewTabButtonPlacement = .right_edge,
+    new_tab_icon: []const u8 = NewTabButton.default_icon,
+
+    /// how tabs are separated: "caps", the left and right separators of
+    /// every tab with the spacer between them, or "shared", one separator
+    /// between two tabs, see shared_left
+    tab_mode: TabMode = .caps,
+    /// a separator left of the first tab of every split, in both modes
+    first_tab_left_separator: bool = false,
+    /// the indicator, and the close or save icon on hover, in both modes;
+    /// false for none of them, whatever their settings
+    show_indicators: bool = true,
+    /// shared: between tabs of different backgrounds, in the background of
+    /// the tab before it on that of the tab after it
+    shared_left: []const u8 = "\u{e0b0}",
+    /// shared: instead of shared_left before the active or hovered tab, in
+    /// its background on that of the tab before it; "" for shared_left there
+    shared_right: []const u8 = "\u{e0d7}",
+    /// shared: between tabs of the same background, and after the last tab
+    shared_spacer: []const u8 = "\u{e0b1}",
+    /// shared: the color of shared_spacer, unfocused_spacer_fg in unfocused splits
+    shared_spacer_fg: colors = .inactive_fg,
+    /// shared: the tab that the separator between two tabs is part of, hovered
+    /// and clicked with it: the one on its left, on its right, or none; the
+    /// one after the last tab is always part of it
+    shared_spacer_part_of: SharedSpacerPartOf = .none,
 
     spacer: []const u8 = "|",
     spacer_fg: colors = .active_bg,
@@ -144,6 +185,12 @@ const @"style.config" = struct {
 };
 pub const Style = @"style.config";
 
+pub const NewTabButtonPlacement = enum { after_last_tab, right_edge, none };
+
+pub const TabMode = enum { caps, shared };
+
+pub const SharedSpacerPartOf = enum { left, right, none };
+
 pub fn create(allocator: std.mem.Allocator, parent: Plane, event_handler: ?EventHandler, arg: ?[]const u8) @import("widget.zig").CreateError!Widget {
     const min_tabs = if (arg) |str_size| std.fmt.parseInt(usize, str_size, 10) catch null else null;
     const self = try allocator.create(TabBar);
@@ -157,10 +204,36 @@ pub fn create(allocator: std.mem.Allocator, parent: Plane, event_handler: ?Event
         .ctx = self,
         .get = TabBar.menu_button_style,
     });
+    errdefer self.menu_button.deinit(allocator);
+    self.new_tab_button = try NewTabButton.create(allocator, self.splits_list.plane, self.tab_style.new_tab_icon, .{
+        .ctx = self,
+        .get = TabBar.new_tab_button_style,
+    });
     self.splits_list.ctx = self;
     self.splits_list.prepare_resize = TabBar.prepare_splits_resize;
     return Widget.to(self);
 }
+
+/// Where a tab or the new tab button is in its split, and the shared
+/// separators it draws in its own width, see Style.shared_spacer_part_of
+const OwnBoundaries = struct {
+    /// the first one of its split, see Style.first_tab_left_separator
+    first: bool = false,
+    /// the separator on its left, after the bar when first
+    left: bool = false,
+    /// the separator on its right, before the bar when last
+    right: bool = false,
+    last: bool = false,
+    /// where it is in the widgets of its split, for the ones beside it
+    index: usize = 0,
+};
+
+/// The tab or the bar on one side of a shared boundary
+const BoundarySide = struct {
+    bg: colors,
+    stands_out: bool = false,
+    bar: bool = false,
+};
 
 pub const TabBar = struct {
     allocator: std.mem.Allocator,
@@ -168,6 +241,8 @@ pub const TabBar = struct {
     splits_list: *WidgetList,
     splits_list_widget: Widget,
     menu_button: Widget,
+    /// in the top right corner, the menu button left of it when that is right
+    new_tab_button: Widget,
     event_handler: ?EventHandler,
     tabs: []TabBarTab = &[_]TabBarTab{},
     active_focused_buffer_ref: ?Buffer.Ref = null,
@@ -261,6 +336,7 @@ pub const TabBar = struct {
             .splits_list = w,
             .splits_list_widget = w.widget(),
             .menu_button = undefined,
+            .new_tab_button = undefined,
             .event_handler = event_handler,
             .tab_style = tab_style,
             .tab_style_bufs = tab_style_bufs,
@@ -271,21 +347,29 @@ pub const TabBar = struct {
     fn prepare_splits_resize(ctx: ?*anyopaque, splits_list: *WidgetList, box: Widget.Box) Widget.Box {
         const self: *Self = @ptrCast(@alignCast(ctx.?));
         const show_menu = tui.config().show_menu;
+        // the new tab button in the corner, the menu button left of it
+        const new_tab_w: usize = if (self.tab_style.new_tab_button == .right_edge) @min(NewTabButton.width_of(self.new_tab_button), box.w) else 0;
+        var new_tab_box = box;
+        new_tab_box.w = new_tab_w;
+        new_tab_box.frame = .{};
+        new_tab_box.x = box.x + box.w - new_tab_w;
+        self.new_tab_button.resize(new_tab_box);
         const button_w: usize = switch (show_menu) {
-            .left, .right => @min(MenuButton.width, box.w),
+            .left, .right => @min(MenuButton.width, box.w - new_tab_w),
             .bar, .none => 0,
         };
         var button_box = box;
         button_box.w = button_w;
         button_box.frame = .{};
-        if (show_menu == .right) button_box.x = box.x + box.w - button_w;
+        if (show_menu == .right) button_box.x = box.x + box.w - new_tab_w - button_w;
         self.menu_button.resize(button_box);
 
         const items = splits_list.widgets.items;
+        const right_w = new_tab_w + if (show_menu == .right) button_w else 0;
         for (items, 0..) |*w, idx| if (w.widget.dynamic_cast(WidgetScrollBox)) |scroll| {
             scroll.inset = .{
                 .head = if (show_menu == .left and idx == 0) button_w else 0,
-                .tail = if (show_menu == .right and idx == items.len - 1) button_w else 0,
+                .tail = if (idx == items.len - 1) right_w else 0,
             };
         };
         return box;
@@ -296,6 +380,7 @@ pub const TabBar = struct {
         for (self.tabs) |tab| self.destroy_tab_widget(tab.widget);
         self.allocator.free(self.tabs);
         self.menu_button.deinit(allocator);
+        self.new_tab_button.deinit(allocator);
         self.splits_list_widget.deinit(allocator);
         allocator.destroy(self);
     }
@@ -360,9 +445,50 @@ pub const TabBar = struct {
             if (self.dragging_ref == tab.buffer_ref) continue;
             const buffer = buffer_manager.buffer_from_ref(tab.buffer_ref) orelse continue;
             if (mv.get_editor_for_buffer(buffer) == null) continue;
-            const scroll = self.scroll_at(tab.view orelse 0) orelse continue;
+            const view = tab.view orelse 0;
+            const scroll = self.scroll_at(view) orelse continue;
+            // the tab and its separators in the opaque part of the tab bar,
+            // the tabs beside it from where it fades out
+            const fade = self.tab_style.clipping_fade_cells;
+            const before, const after = self.separator_widths(view, tab.widget);
+            scroll.follow_margin = .{ .head = fade + before, .tail = fade + after };
+            // always as fast as a wheel click after a pause
+            const cell_w: f64 = @floatFromInt(@max(1, self.plane.cell_x()));
+            const max_lag_s: f64 = @as(f64, @floatFromInt(@max(1, tui.config().animation_max_lag))) / std.time.ms_per_s;
+            scroll.follow_speed = cell_w * tab_scroll_step_cells / max_lag_s;
             scroll.follow(@backingInt(tab.buffer_ref), tab.widget);
         }
+    }
+
+    /// The columns of the separators before and after the tab `w` in split
+    /// `view` that are not part of it: the spacers, or the shared separators
+    /// of no tab, or of the tabs beside it, see Style.shared_spacer_part_of
+    fn separator_widths(self: *const Self, view: usize, w: Widget) struct { usize, usize } {
+        const split = self.split_at(view) orelse return .{ 0, 0 };
+        const items = split.widgets.items;
+        const idx = for (items, 0..) |item, i| {
+            if (item.widget.ptr == w.ptr) break i;
+        } else return .{ 0, 0 };
+        const before = if (idx > 0) self.separator_width(items[idx - 1].widget, .right) else 0;
+        const after = if (idx + 1 < items.len) self.separator_width(items[idx + 1].widget, .left) else 0;
+        return .{ before, after };
+    }
+
+    /// The columns of the separator `w` is, or of the one on its `side`
+    /// that it draws: none for the drop target and the rest
+    fn separator_width(self: *const Self, w: Widget, side: enum { left, right }) usize {
+        if (w.dynamic_cast(spacer)) |sp| return sp.plane.dim_x();
+        const boundaries: OwnBoundaries = if (w.dynamic_cast(Tab.ButtonType)) |btn|
+            btn.opts.ctx.boundaries
+        else if (w.dynamic_cast(new_tab.ButtonType)) |btn|
+            btn.opts.ctx.boundaries
+        else
+            return 0;
+        const own = switch (side) {
+            .left => boundaries.left,
+            .right => boundaries.right,
+        };
+        return if (own) self.boundary_width(w.plane.*) else 0;
     }
 
     pub fn render(self: *Self, theme: *const Widget.Theme) bool {
@@ -382,13 +508,25 @@ pub const TabBar = struct {
                 scroll.fade_color = self.bar_bg(view).from_theme(theme);
             };
         const more = self.splits_list_widget.render(theme);
-        return self.menu_button.render(theme) or more;
+        const menu_more = self.menu_button.render(theme);
+        return self.new_tab_button.render(theme) or menu_more or more;
     }
 
     fn menu_button_style(ctx: ?*anyopaque, theme: *const Widget.Theme) Widget.Theme.Style {
         const self: *Self = @ptrCast(@alignCast(ctx.?));
         const views = self.splits_list.widgets.items.len;
         const view = if (tui.config().show_menu == .right and views > 0) views - 1 else 0;
+        return .{
+            .fg = self.bar_fg(view).from_theme(theme),
+            .bg = self.bar_bg(view).from_theme(theme),
+        };
+    }
+
+    /// as the menu button on the right, at the end of the last split
+    fn new_tab_button_style(ctx: ?*anyopaque, theme: *const Widget.Theme) Widget.Theme.Style {
+        const self: *Self = @ptrCast(@alignCast(ctx.?));
+        const views = self.splits_list.widgets.items.len;
+        const view = if (views > 0) views - 1 else 0;
         return .{
             .fg = self.bar_fg(view).from_theme(theme),
             .bg = self.bar_bg(view).from_theme(theme),
@@ -498,11 +636,14 @@ pub const TabBar = struct {
         var hover_view: ?usize = null;
         for (self.splits_list.widgets.items, 0..) |*split_widgetstate, idx|
             if (split_of(split_widgetstate.widget)) |split| {
-                for (split.widgets.items) |*widgetstate|
+                for (split.widgets.items) |*widgetstate| {
+                    // the new tab button after the tabs is part of the strip
                     if (widgetstate.widget.dynamic_cast(drop_target.ButtonType)) |btn| {
-                        if (btn.hover)
-                            hover_view = idx;
-                    };
+                        if (btn.hover) hover_view = idx;
+                    } else if (widgetstate.widget.dynamic_cast(new_tab.ButtonType)) |btn| {
+                        if (btn.hover) hover_view = idx;
+                    }
+                }
             };
         self.set_editor_drop(null);
         if (hover_view) |view| {
@@ -631,8 +772,12 @@ pub const TabBar = struct {
         const scroll = self.scroll_at(view) orelse return false;
         const cell_w: f32 = @floatFromInt(@max(1, self.plane.cell_x()));
         const step_px = cell_w * tab_scroll_step_cells;
+        // a wheel click cut short at an end of the tabs goes as fast as the
+        // others, the touchpad goes as far as it moves
+        var speed_from: WidgetScrollBox.SpeedFrom = .request;
         const px: f32 = if (try m.match(.{ "scroll", tp.extract(&event) })) blk: {
             const fast: f32 = if (tui.mouse_actions(event.mods).fast_scroll) 5 else 1;
+            if (event.source == .finger or event.source == .continuous) speed_from = .destination;
             break :blk switch (event.source) {
                 .finger, .continuous => @floatFromInt(event.amount.delta.x + event.amount.delta.y),
                 .wheel, .unknown => @as(f32, @floatFromInt(event.amount.step.x + event.amount.step.y)) * step_px * fast,
@@ -656,7 +801,7 @@ pub const TabBar = struct {
         // from where it is going, quick wheel clicks add up
         if (whole != 0) {
             scroll.user_scrolled = true;
-            scroll.scroll_to_px(scroll.scroll_dest_px + @as(i32, @intFromFloat(whole)));
+            scroll.scroll_to_px(scroll.scroll_dest_px + @as(i32, @intFromFloat(whole)), speed_from);
         }
         return true;
     }
@@ -673,12 +818,13 @@ pub const TabBar = struct {
     pub fn walk(self: *Self, ctx: *anyopaque, f: Widget.WalkFn) bool {
         if (f(ctx, Widget.to(self), .begin)) return true;
         if (self.menu_button.walk(ctx, f)) return true;
+        if (self.new_tab_button.walk(ctx, f)) return true;
         if (self.splits_list_widget.walk(ctx, f)) return true;
         return f(ctx, Widget.to(self), .end);
     }
 
     pub fn hover(self: *Self) bool {
-        return self.splits_list_widget.hover() or self.menu_button.hover();
+        return self.splits_list_widget.hover() or self.menu_button.hover() or self.new_tab_button.hover();
     }
 
     fn update_tabs(self: *Self, drag_source: ?Widget) !bool {
@@ -714,26 +860,40 @@ pub const TabBar = struct {
             while (split.pop()) |widget| if (widget.dynamic_cast(Tab.ButtonType) == null)
                 widget.deinit(self.allocator);
 
+        const s = &self.tab_style;
+        const shared = s.tab_mode == .shared;
         for (0..views) |view| {
-            var first = true;
+            // the tabs, then the new tab button, with what separates them
+            var prev: ?*OwnBoundaries = null;
             const scroll = self.scroll_at(view) orelse continue;
             const view_widget_list = self.split_at(view) orelse continue;
             for (self.tabs) |*tab| {
                 const tab_view = tab.view orelse 0;
                 if (tab_view != view) continue;
-                if (first) {
-                    first = false;
-                } else {
-                    try view_widget_list.add(try self.make_spacer(view_widget_list.plane, view));
-                }
                 scroll.adopt(tab.widget);
+                const btn = tab.widget.dynamic_cast(Tab.ButtonType) orelse continue;
+                try self.add_separator(view_widget_list, view, prev);
+                btn.opts.ctx.boundaries = self.own_boundaries(view_widget_list, prev == null);
+                prev = &btn.opts.ctx.boundaries;
                 try view_widget_list.add(tab.widget);
-                if (tab.widget.dynamic_cast(Tab.ButtonType)) |btn| {
-                    if (buffer_manager.buffer_from_ref(tab.buffer_ref)) |buffer| {
-                        try btn.update_label(Tab.name_from_buffer(buffer));
-                        btn.opts.ctx.view = view;
-                    }
+                if (buffer_manager.buffer_from_ref(tab.buffer_ref)) |buffer| {
+                    try btn.update_label(Tab.name_from_buffer(buffer));
+                    btn.opts.ctx.view = view;
                 }
+            }
+            if (s.new_tab_button == .after_last_tab) {
+                try self.add_separator(view_widget_list, view, prev);
+                const button = try new_tab.create(self, view_widget_list.plane, view);
+                if (button.dynamic_cast(new_tab.ButtonType)) |btn| {
+                    btn.opts.ctx.boundaries = self.own_boundaries(view_widget_list, prev == null);
+                    // nothing after it
+                    btn.opts.ctx.boundaries.last = true;
+                }
+                try view_widget_list.add(button);
+            } else if (prev) |last| {
+                // the separator after the last tab is part of it
+                last.right = shared;
+                last.last = true;
             }
             try view_widget_list.add(try self.make_drop_target(view_widget_list.plane, view));
         }
@@ -813,7 +973,136 @@ pub const TabBar = struct {
     }
 
     fn make_spacer(self: *@This(), parent: Plane, view: usize) !Widget {
-        return spacer.create(self.allocator, parent, &self.tab_style, view, null, self);
+        return spacer.create(self.allocator, parent, &self.tab_style, view, null, self, null);
+    }
+
+    /// What goes next in `list`, the widgets of split `view`, between the
+    /// tab or the new tab button `prev` and the next one: in caps mode the
+    /// spacer, in shared mode a separator, part of one of them or of none,
+    /// see Style.shared_spacer_part_of; nothing before the first
+    fn add_separator(self: *Self, list: *WidgetList, view: usize, prev_: ?*OwnBoundaries) !void {
+        const prev = prev_ orelse return;
+        const s = &self.tab_style;
+        if (s.tab_mode == .caps) return list.add(try self.make_spacer(list.plane, view));
+        switch (s.shared_spacer_part_of) {
+            .left => prev.right = true,
+            .right => {},
+            .none => try list.add(try spacer.create(self.allocator, list.plane, s, view, null, self, list.widgets.items.len)),
+        }
+    }
+
+    /// Of the tab or the new tab button added next to `list`: the shared
+    /// separator on its left that it draws, at the start of its split or
+    /// after the one before it, see Style.shared_spacer_part_of
+    fn own_boundaries(self: *const Self, list: *const WidgetList, first: bool) OwnBoundaries {
+        const s = &self.tab_style;
+        const shared = s.tab_mode == .shared;
+        return .{
+            .first = first,
+            .left = shared and if (first) s.first_tab_left_separator else s.shared_spacer_part_of == .right,
+            .index = list.widgets.items.len,
+        };
+    }
+
+    /// How a widget of the tabs of split `view` is drawn, for the shared
+    /// boundaries beside it: its background, and whether it stands out, as
+    /// the active or hovered tab; null for none, as at the ends, the bar
+    fn boundary_side(self: *Self, w_: ?Widget, view: usize) BoundarySide {
+        const bar: BoundarySide = .{ .bg = self.bar_bg(view), .bar = true };
+        const w = w_ orelse return bar;
+        if (w.dynamic_cast(new_tab.ButtonType)) |_| return .{ .bg = self.tab_style.selected_bg, .stands_out = true };
+        const btn = w.dynamic_cast(Tab.ButtonType) orelse return bar;
+        const tab = &btn.opts.ctx;
+        const s = &self.tab_style;
+        // a tab being dragged leaves its place empty, see Tab.render_dragging
+        if (btn.drag_pos) |_| return .{ .bg = s.inactive_bg };
+        const buffer_manager = tui.get_buffer_manager() orelse return bar;
+        const state_bg: ?colors = switch (Tab.indicator_for(buffer_manager.buffer_from_ref(tab.buffer_ref))) {
+            .dirty => s.dirty_bg,
+            .changed_on_disk => s.changed_on_disk_bg,
+            .deleted_on_disk => s.deleted_on_disk_bg,
+            else => null,
+        };
+        const active = tab.is_active();
+        const mode_bg = if (btn.hover)
+            s.selected_bg
+        else if (active)
+            (if (tab.is_focused()) s.active_bg else s.unfocused_active_bg)
+        else if (tab.is_focused()) s.inactive_bg else s.unfocused_inactive_bg;
+        return .{ .bg = state_bg orelse mode_bg, .stands_out = btn.hover or active };
+    }
+
+    /// The columns of a shared separator: the widest of its glyphs, which it
+    /// changes between without a layout
+    fn boundary_width(self: *const Self, plane: Plane) usize {
+        const s = &self.tab_style;
+        return @max(
+            plane.egc_chunk_width(s.shared_left, 0, 1),
+            plane.egc_chunk_width(s.shared_right, 0, 1),
+            plane.egc_chunk_width(s.shared_spacer, 0, 1),
+        );
+    }
+
+    /// The columns a tab or the new tab button keeps for the separators it draws
+    fn own_boundaries_width(self: *const Self, plane: Plane, boundaries: OwnBoundaries) usize {
+        const left = if (boundaries.left) self.boundary_width(plane) else 0;
+        const right = if (boundaries.right) self.boundary_width(plane) else 0;
+        return left + right;
+    }
+
+    /// The tab or the new tab button beside the one at `index` in split
+    /// `view`, `w`, as it is drawn: null for the bar, also when `w` is no
+    /// longer there
+    fn side_at(self: *Self, w: Widget, index: usize, view: usize, side: enum { before, after }) ?Widget {
+        const split = self.split_at(view) orelse return null;
+        const items = split.widgets.items;
+        if (index >= items.len or items[index].widget.ptr != w.ptr) return null;
+        return switch (side) {
+            .before => if (index > 0) items[index - 1].widget else null,
+            .after => if (index + 1 < items.len) items[index + 1].widget else null,
+        };
+    }
+
+    /// Draw the separators of `w`, a tab or the new tab button of split
+    /// `view`, at the ends of its `plane`, from its background and those of
+    /// the ones beside it, or of the bar
+    fn draw_own_boundaries(self: *Self, plane: *Plane, w: Widget, boundaries: OwnBoundaries, view: usize, theme: *const Widget.Theme) void {
+        const own = self.boundary_side(w, view);
+        const width = self.boundary_width(plane.*);
+        if (boundaries.left) {
+            const before = if (boundaries.first) null else self.side_at(w, boundaries.index, view, .before);
+            self.draw_boundary(plane, 0, width, self.boundary_side(before, view), own, view, theme);
+        }
+        if (boundaries.right) {
+            const after = if (boundaries.last) null else self.side_at(w, boundaries.index, view, .after);
+            self.draw_boundary(plane, plane.dim_x() -| width, width, own, self.boundary_side(after, view), view, theme);
+        }
+    }
+
+    /// One shared separator, `width` columns from column `x` of `plane`,
+    /// between `left` and `right` in split `view`: see Style.shared_left
+    fn draw_boundary(self: *const Self, plane: *Plane, x: usize, width: usize, left: BoundarySide, right: BoundarySide, view: usize, theme: *const Widget.Theme) void {
+        const s = &self.tab_style;
+        const left_bg = left.bg.from_theme(theme);
+        const right_bg = right.bg.from_theme(theme);
+        // a glyph narrower than the widest in the background after it
+        plane.set_style(.{ .fg = right_bg, .bg = right_bg });
+        plane.cursor_move_yx(0, @intCast(x));
+        for (0..width) |_| _ = plane.putstr(" ") catch break;
+        plane.cursor_move_yx(0, @intCast(x));
+        if (std.meta.eql(left_bg, right_bg)) {
+            // nothing to separate from the bar at the start
+            if (left.bar) return;
+            const fg = if (is_active_view(view)) s.shared_spacer_fg else s.unfocused_spacer_fg;
+            plane.set_style(.{ .fg = fg.from_theme(theme), .bg = left_bg });
+            _ = plane.putstr(s.shared_spacer) catch {};
+        } else if (right.stands_out and s.shared_right.len > 0) {
+            plane.set_style(.{ .fg = right_bg, .bg = left_bg });
+            _ = plane.putstr(s.shared_right) catch {};
+        } else {
+            plane.set_style(.{ .fg = left_bg, .bg = right_bg });
+            _ = plane.putstr(s.shared_left) catch {};
+        }
     }
 
     fn make_drop_target(self: *@This(), parent: Plane, view: usize) !Widget {
@@ -1160,6 +1449,7 @@ const Tab = struct {
     close_pos: ?i32 = null,
     save_pos: ?i32 = null,
     on_event: ?EventHandler = null,
+    boundaries: OwnBoundaries = .{},
 
     const ButtonType = Button.Options(@This()).ButtonType;
 
@@ -1246,6 +1536,7 @@ const Tab = struct {
                 const hit = self.render_tab(&top_layer, btn.opts.label, .{ .active = self.is_active(), .dragging = true }, theme);
                 self.close_pos = hit.close_pos;
                 self.save_pos = hit.save_pos;
+                self.draw_floating_boundaries(&top_layer, theme);
                 tui.rdr().request_mouse_cursor_pointer(true);
             }
         } else {
@@ -1257,6 +1548,8 @@ const Tab = struct {
             self.close_pos = hit.close_pos;
             self.save_pos = hit.save_pos;
         }
+        // its shared boundaries, part of it: hovered and clicked with it
+        self.tabbar.draw_own_boundaries(&btn.plane, Widget.to(btn), self.boundaries, self.view, theme);
         return false;
     }
 
@@ -1280,16 +1573,44 @@ const Tab = struct {
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
         const buffer_ = buffer_manager.buffer_from_ref(self.buffer_ref);
         const is_dirty = if (buffer_) |buffer| buffer.is_dirty() else false;
+        const indicator = indicator_for(buffer_);
+        const caps = self.tab_style.tab_mode == .caps;
         var content: tab_render.Content = .{
             .label = label,
-            .indicator = indicator_for(buffer_),
+            .indicator = indicator,
             .hover_action = if (is_dirty) .save else .close,
+            .slot = self.tab_style.show_indicators,
+            .left_cap = caps and (!self.boundaries.first or self.tab_style.first_tab_left_separator),
+            .right_cap = caps,
+            .left_space = if (self.boundaries.left) self.tabbar.boundary_width(plane.*) else 0,
+            .own_fill = !caps,
         };
         if (self.tab_style.file_type_icon) if (buffer_) |buffer| if (buffer.file_type_icon) |icon| {
             content.icon = icon;
             content.icon_color = if (buffer.file_type_color) |color| if (!(color == 0xFFFFFF or color == 0x000000 or color == 0x000001)) color else null else null;
         };
         return tab_render.render(plane, self.tab_style, theme, state, content);
+    }
+
+    /// The shared separators of the tab where it floats while dragged, with
+    /// the bar on both sides, in the colors it is drawn in then, selected or
+    /// those of its state
+    fn draw_floating_boundaries(self: *@This(), plane: *Plane, theme: *const Widget.Theme) void {
+        const s = self.tab_style;
+        const buffer_manager = tui.get_buffer_manager() orelse return;
+        const state_bg: ?colors = switch (indicator_for(buffer_manager.buffer_from_ref(self.buffer_ref))) {
+            .dirty => s.dirty_bg,
+            .changed_on_disk => s.changed_on_disk_bg,
+            .deleted_on_disk => s.deleted_on_disk_bg,
+            else => null,
+        };
+        const floating: BoundarySide = .{ .bg = state_bg orelse s.selected_bg, .stands_out = true };
+        const bar = self.tabbar.boundary_side(null, self.view);
+        const width = self.tabbar.boundary_width(plane.*);
+        if (self.boundaries.left)
+            self.tabbar.draw_boundary(plane, 0, width, bar, floating, self.view, theme);
+        if (self.boundaries.right)
+            self.tabbar.draw_boundary(plane, plane.dim_x() -| width, width, floating, bar, self.view, theme);
     }
 
     fn render_dragging(self: *@This(), plane: *Plane, theme: *const Widget.Theme) void {
@@ -1309,18 +1630,30 @@ const Tab = struct {
         const indicator = indicator_for(buffer_manager.buffer_from_ref(self.buffer_ref));
         const active = self.is_active();
         const len = btn.plane.egc_chunk_width(btn.opts.label, 0, 1);
-        const len_padding = padding_len(btn.plane, self.tabbar.tab_style, active, indicator);
-        return .{ .static = len + len_padding };
+        const left_cap = !self.boundaries.first or self.tabbar.tab_style.first_tab_left_separator;
+        const len_padding = padding_len(btn.plane, self.tabbar.tab_style, active, indicator, left_cap);
+        return .{ .static = len + len_padding + self.tabbar.own_boundaries_width(btn.plane, self.boundaries) };
     }
 
-    fn padding_len(plane: Plane, tab_style: Style, active: bool, indicator: tab_render.Indicator) usize {
+    /// The columns of all but the label: as tab_render.chrome_width, without
+    /// the indicator when not shown, and without the left and right
+    /// separators in shared mode, or the left one when `left_cap` is false
+    fn padding_len(plane: Plane, tab_style: Style, active: bool, indicator: tab_render.Indicator, left_cap: bool) usize {
         const len_file_icon: usize = if (tab_style.file_type_icon) 3 else 0;
         const len_close_icon = plane.egc_chunk_width(tab_style.close_icon, 0, 1);
         const len_indicator = switch (indicator) {
             .clean => 0,
             else => plane.egc_chunk_width(tab_render.indicator_glyph(&tab_style, indicator).glyph, 0, 1),
         };
-        return len_file_icon + tab_render.chrome_width(plane, &tab_style, active, @max(len_close_icon, len_indicator));
+        const len_slot = if (tab_style.show_indicators) @max(len_close_icon, len_indicator) + 1 else 0; // +1 for the leading space
+        const len_padding = plane.egc_chunk_width(tab_style.padding, 0, 1) * (tab_style.padding_left + tab_style.padding_right);
+        const left = if (active) tab_style.active_left else tab_style.inactive_left;
+        const right = if (active) tab_style.active_right else tab_style.inactive_right;
+        const len_caps = if (tab_style.tab_mode == .caps)
+            (if (left_cap) plane.egc_chunk_width(left, 0, 1) else 0) + plane.egc_chunk_width(right, 0, 1)
+        else
+            0;
+        return len_file_icon + len_slot + len_padding + len_caps;
     }
 
     fn name_from_buffer(buffer: *Buffer) []const u8 {
@@ -1348,6 +1681,83 @@ fn is_active_view(view: usize) bool {
     const mv = tui.mainview() orelse @panic("tabs no main view");
     return view == mv.get_active_view();
 }
+
+/// The button after the last tab of a split that opens a new tab there,
+/// drawn as a selected tab: its separators and colors, the new_tab_icon
+const new_tab = struct {
+    tabbar: *TabBar,
+    view: usize,
+    on_event: ?EventHandler = null,
+    boundaries: OwnBoundaries = .{},
+
+    const ButtonType = Button.Options(@This()).ButtonType;
+
+    fn create(tabbar: *TabBar, parent: Plane, view: usize) !Widget {
+        return Button.create_widget(@This(), tabbar.allocator, parent, .{
+            .ctx = .{ .tabbar = tabbar, .view = view },
+            .label = tabbar.tab_style.new_tab_icon,
+            .on_click = on_click,
+            .on_layout = layout,
+            .on_render = render,
+            // the wheel scrolls the tabs and a dragged tab drops here, as
+            // over the rest of the strip
+            .on_mouse = on_mouse,
+            .on_event = EventHandler.bind(tabbar, TabBar.handle_event),
+        });
+    }
+
+    fn on_mouse(self: *@This(), _: *ButtonType, m: tp.message) error{Exit}!bool {
+        return self.tabbar.scroll_tabs(self.view, m);
+    }
+
+    fn on_click(self: *@This(), _: *ButtonType, _: Widget.Pos) void {
+        // in this split
+        command.executeName("focus_split", command.fmt(.{self.view})) catch {};
+        command.executeName("create_new_file", .empty()) catch |e| std.log.err("new tab: {t}", .{e});
+    }
+
+    fn layout(self: *@This(), btn: *ButtonType) Widget.Layout {
+        const s = &self.tabbar.tab_style;
+        const padding = btn.plane.egc_chunk_width(s.padding, 0, 1) * (s.padding_left + s.padding_right);
+        // with shared separators no separators of its own
+        // its left one in caps mode, see Style.first_tab_left_separator
+        const left_cap = !self.boundaries.first or s.first_tab_left_separator;
+        const caps = if (s.tab_mode == .caps)
+            (if (left_cap) btn.plane.egc_chunk_width(s.selected_left, 0, 1) else 0) + btn.plane.egc_chunk_width(s.selected_right, 0, 1)
+        else
+            0;
+        const boundaries = self.tabbar.own_boundaries_width(btn.plane, self.boundaries);
+        return .{ .static = caps + padding + btn.plane.egc_chunk_width(btn.opts.label, 0, 1) + boundaries };
+    }
+
+    fn render(self: *@This(), btn: *ButtonType, theme: *const Widget.Theme) bool {
+        const s = &self.tabbar.tab_style;
+        const plane = &btn.plane;
+        plane.set_base_style(theme.editor);
+        plane.erase();
+        plane.home();
+        plane.set_style(.{ .fg = s.selected_fg.from_theme(theme), .bg = s.selected_bg.from_theme(theme) });
+        plane.fill(" ");
+        plane.home();
+        // after its shared separator on the left
+        if (self.boundaries.left) plane.cursor_move_yx(0, @intCast(self.tabbar.boundary_width(plane.*)));
+        const caps = s.tab_mode == .caps;
+        plane.set_style(.{ .fg = s.selected_left_fg.from_theme(theme), .bg = s.selected_left_bg.from_theme(theme) });
+        if (caps and (!self.boundaries.first or s.first_tab_left_separator)) put_glyph(plane, s.selected_left, s.selected_left_fg_transparent, .normal);
+        // hovered, as the menu button
+        const fg = if (btn.hover) theme.statusbar_hover.fg orelse s.selected_fg.from_theme(theme) else s.selected_fg.from_theme(theme);
+        plane.set_base_style(.{ .fg = theme.editor.fg, .bg = s.selected_bg.from_theme(theme) });
+        plane.set_style(.{ .fg = fg });
+        for (0..s.padding_left) |_| _ = plane.putstr(s.padding) catch {};
+        _ = plane.putstr(btn.opts.label) catch {};
+        for (0..s.padding_right) |_| _ = plane.putstr(s.padding) catch {};
+        plane.set_base_style(theme.editor);
+        plane.set_style(.{ .fg = s.selected_right_fg.from_theme(theme), .bg = s.selected_right_bg.from_theme(theme) });
+        if (caps) put_glyph(plane, s.selected_right, s.selected_right_fg_transparent, .normal);
+        self.tabbar.draw_own_boundaries(plane, Widget.to(btn), self.boundaries, self.view, theme);
+        return false;
+    }
+};
 
 const drop_target = struct {
     tabbar: *TabBar,
@@ -1403,6 +1813,9 @@ const spacer = struct {
     view: usize,
     /// the tab bar it separates tabs of, which scrolls with the mouse wheel over it
     tabbar: ?*TabBar,
+    /// in shared mode, a shared separator part of no tab, see
+    /// Style.shared_spacer_part_of: where it is in the widgets of its split
+    shared_index: ?usize,
 
     const Self = @This();
 
@@ -1413,17 +1826,22 @@ const spacer = struct {
         view: usize,
         event_handler: ?EventHandler,
         tabbar: ?*TabBar,
+        shared_index: ?usize,
     ) @import("widget.zig").CreateError!Widget {
         const self: *Self = try allocator.create(Self);
         errdefer allocator.destroy(self);
         self.* = .{
             .plane = try Plane.init(&(Widget.Box{}).opts(@typeName(Self)), parent),
-            .layout_ = .{ .static = self.plane.egc_chunk_width(style.spacer, 0, 1) },
+            .layout_ = undefined,
             .on_event = event_handler,
             .style = style,
             .view = view,
             .tabbar = tabbar,
+            .shared_index = shared_index,
         };
+        // a shared separator as wide as those the tabs draw
+        const shared_width: ?usize = if (shared_index != null) if (tabbar) |t| t.boundary_width(self.plane) else null else null;
+        self.layout_ = .{ .static = shared_width orelse self.plane.egc_chunk_width(style.spacer, 0, 1) };
         return Widget.to(self);
     }
 
@@ -1440,6 +1858,13 @@ const spacer = struct {
         self.plane.set_base_style(theme.editor);
         self.plane.erase();
         self.plane.home();
+        if (self.shared_index) |index| if (self.tabbar) |tabbar| {
+            const w = Widget.to(self);
+            const left = tabbar.boundary_side(tabbar.side_at(w, index, self.view, .before), self.view);
+            const right = tabbar.boundary_side(tabbar.side_at(w, index, self.view, .after), self.view);
+            tabbar.draw_boundary(&self.plane, 0, self.plane.dim_x(), left, right, self.view, theme);
+            return false;
+        };
         const focused = is_active_view(self.view);
         const fg = if (focused) self.style.spacer_fg else self.style.unfocused_spacer_fg;
         const bg = if (focused) self.style.spacer_bg else self.style.unfocused_spacer_bg;
@@ -1479,6 +1904,22 @@ pub const colors = enum {
     bar_bg,
     bar_fg,
 
+    // the colors of the gutter, of the theme entries without editor_
+    gutter_bg,
+    gutter_fg,
+    gutter_active_bg,
+    gutter_active_fg,
+    gutter_modified_bg,
+    gutter_modified_fg,
+    gutter_added_bg,
+    gutter_added_fg,
+    gutter_deleted_bg,
+    gutter_deleted_fg,
+    diff_gutter_inserted_line_bg,
+    diff_gutter_inserted_line_fg,
+    diff_gutter_removed_line_bg,
+    diff_gutter_removed_line_fg,
+
     Error,
     Warning,
     Information,
@@ -1500,6 +1941,20 @@ pub const colors = enum {
             .unfocused_inactive_fg => theme.tab_unfocused_inactive.fg,
             .bar_bg => theme.tab_bar.bg,
             .bar_fg => theme.tab_bar.fg,
+            .gutter_bg => theme.editor_gutter.bg,
+            .gutter_fg => theme.editor_gutter.fg,
+            .gutter_active_bg => theme.editor_gutter_active.bg,
+            .gutter_active_fg => theme.editor_gutter_active.fg,
+            .gutter_modified_bg => theme.editor_gutter_modified.bg,
+            .gutter_modified_fg => theme.editor_gutter_modified.fg,
+            .gutter_added_bg => theme.editor_gutter_added.bg,
+            .gutter_added_fg => theme.editor_gutter_added.fg,
+            .gutter_deleted_bg => theme.editor_gutter_deleted.bg,
+            .gutter_deleted_fg => theme.editor_gutter_deleted.fg,
+            .diff_gutter_inserted_line_bg => theme.diff_editor_gutter_inserted_line.bg,
+            .diff_gutter_inserted_line_fg => theme.diff_editor_gutter_inserted_line.fg,
+            .diff_gutter_removed_line_bg => theme.diff_editor_gutter_removed_line.bg,
+            .diff_gutter_removed_line_fg => theme.diff_editor_gutter_removed_line.fg,
             .Error => theme.editor_error.fg,
             .Warning => theme.editor_warning.fg,
             .Information => theme.editor_information.fg,
