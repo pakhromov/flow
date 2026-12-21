@@ -2280,7 +2280,15 @@ fn move_cursors_rows(ctx: command.Context, direction: Editor.RowDirection) comma
     _ = ctx.args.match(.{tp.extract(&repeat)}) catch false;
     for (ed.cursels.items) |*cursel_| if (cursel_.*) |*cursel| {
         cursel.disable_selection();
-        for (0..@max(repeat, 1)) |_| ed.move_cursor_screen_row(root, cursel, &cursel.cursor, direction, false) catch break;
+        for (0..@max(repeat, 1)) |_| {
+            const before = cursel.cursor;
+            ed.move_cursor_screen_row(root, cursel, &cursel.cursor, direction, false) catch break;
+            // not onto the empty line at the end, as j
+            if (direction == .down and cursel.cursor.row > last_line_vim(root, ed.metrics)) {
+                cursel.cursor = before;
+                break;
+            }
+        }
         if (is_eol_vim(root, &cursel.cursor, ed.metrics)) move_cursor_left_vim(root, &cursel.cursor, ed.metrics) catch {};
     };
     ed.collapse_cursors();

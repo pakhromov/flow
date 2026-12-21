@@ -2341,7 +2341,7 @@ pub const Editor = struct {
 
     /// The cursor of `cursel` is at the end of a screen row it was moved to
     /// with a selection, which is where the next row begins: shown there
-    fn at_row_end(self: *const Self, cursel: *const CurSel) bool {
+    pub fn at_row_end(self: *const Self, cursel: *const CurSel) bool {
         const sx = cursel.screen_x orelse return false;
         if (!sx.row_end or sx.row != cursel.cursor.row or sx.col != cursel.cursor.col) return false;
         if (self.wrap_map() == null) return false;
@@ -2606,11 +2606,12 @@ pub const Editor = struct {
             for (text_rows[first..], first..) |text_row, y| {
                 const row = text_row.line;
                 if (row > sel.end.row) break;
-                try spans.append(self.allocator, .{
-                    .y = y,
-                    .begin_col = if (sel.begin.row < row) 0 else sel.begin.col,
-                    .end_col = if (row < sel.end.row) std.math.maxInt(u32) else sel.end.col,
-                });
+                const begin_col: usize = if (sel.begin.row < row) 0 else sel.begin.col;
+                const end_col: usize = if (row < sel.end.row) std.math.maxInt(u32) else sel.end.col;
+                // with wrapping only the rows of the line it is on
+                const row_end = if (text_row.last) std.math.maxInt(usize) else text_row.end_col;
+                if (begin_col >= row_end or end_col <= text_row.begin_col) continue;
+                try spans.append(self.allocator, .{ .y = y, .begin_col = begin_col, .end_col = end_col });
                 self.selection_span_rows.items[y + 1] += 1;
             }
         };
@@ -3906,16 +3907,29 @@ pub const Editor = struct {
         const first_line = full_rows[0].line;
         const last_line = full_rows[full_rows.len - 1].line;
         if (end_row < first_line or begin.row > last_line) return false;
-        // above the view the box goes below the top row, in the column of the range
+        // ending before the first column shown of the first line, as on a row
+        // of it scrolled away with wrapping, none of it is shown
+        if (end_row == first_line and range.end.row == end_row) {
+            const first_col = full_rows[0].begin_col;
+            // an empty range at that column is shown
+            if (range.end.col < first_col or (range.end.col == first_col and !range.begin.eql(range.end))) return false;
+        }
+        // above the view the box goes below the top row, in the column of the
+        // range; with wrapping it can begin on a row of the first line shown
+        // that is scrolled away, then at the beginning of the top row
+        const above = begin.row < first_line or (begin.row == first_line and begin.col < full_rows[0].begin_col);
         const begin_pos: TextLayout.Pos = if (begin.row < first_line) .{
             .y = 0,
-            .x = if (begin.col < full_rows[0].begin_col) return false else full_rows[0].x + begin.col - full_rows[0].begin_col,
-        } else text_layout.to_screen(begin.row, begin.col) orelse return false;
+            .x = if (self.wrap_map() != null) full_rows[0].x else if (begin.col < full_rows[0].begin_col) return false else full_rows[0].x + begin.col - full_rows[0].begin_col,
+        } else if (above and self.wrap_map() != null)
+            .{ .y = 0, .x = full_rows[0].x }
+        else
+            text_layout.to_screen(begin.row, begin.col) orelse return false;
         if (begin_pos.y >= full_rows.len or begin_pos.x >= self.view.cols) return false;
         const top: usize = @intCast(@max(0, self.plane.abs_y()));
         const bottom = top + self.plane.dim_y();
         const x = @as(usize, @intCast(@max(0, self.plane.abs_x()))) + begin_pos.x;
-        const above_end = top + if (begin.row < first_line) 0 else begin_pos.y;
+        const above_end = top + if (above) 0 else begin_pos.y;
         // the row of the end of the range, or the last row of its last line
         const end_y: ?usize = if (end_row > last_line) null else if (end_row == range.end.row)
             (if (text_layout.to_screen(end_row, range.end.col)) |pos| pos.y else (text_layout.line_rows(end_row) orelse unreachable).end - 1)
@@ -5146,6 +5160,21 @@ pub const Editor = struct {
             sel.end.col = sel.end.col -| overshoot;
             sel.end.target = sel.end.col;
         }
+        // with wrapping, past the text of a row the end of the selection is
+        // after its last grapheme, at the end of that row
+        var row_end: ?CurSel.ScreenX = null;
+        if (self.wrap_map() != null and self.selection_mode == .char) {
+            const text_layout = self.layout_at(self.top_row(), self.draw_rows(), self.draw_cols());
+            const yi: usize = @intCast(y_);
+            if (yi < text_layout.rows.items.len) {
+                const r = text_layout.rows.items[yi];
+                if (!r.last and r.begin_col + (@as(usize, @intCast(x_)) -| r.x) >= r.end_col) {
+                    sel.end.col = r.end_col;
+                    sel.end.target = sel.end.col;
+                    row_end = .{ .x = r.x + (r.end_col - r.begin_col), .row = sel.end.row, .col = sel.end.col, .row_end = true, .root = @intFromPtr(root) };
+                }
+            }
+        }
         const initial = self.selection_drag_initial orelse sel.*;
         switch (self.selection_mode) {
             .char => {},
@@ -5173,6 +5202,9 @@ pub const Editor = struct {
         }
         primary.cursor = sel.end;
         primary.check_selection();
+        if (row_end) |sx| if (primary.cursor.eql(.{ .row = sx.row, .col = sx.col })) {
+            primary.screen_x = sx;
+        };
         self.collapse_cursors();
         if (!self.drag_no_scroll) self.clamp_mouse(now);
     }
@@ -5272,6 +5304,9 @@ pub const Editor = struct {
                     .mouse_col = @min(row.begin_col + (mouse_x -| row.x), row_end),
                     .left_col = row.begin_col + (left_x -| row.x),
                     .row_end = row_end,
+                    .last = k + 1 == rows.len,
+                    .x = row.x,
+                    .begin_col = row.begin_col,
                 };
             }
             const width = rectangle_line_parts(self.allocator, root, at.line, line_parts, k0 + count == rows.len, self.metrics) catch return;
@@ -5283,13 +5318,23 @@ pub const Editor = struct {
             (self.cursels.addOne(self.allocator) catch return).* = kept;
         const base = self.cursels.items.len;
         var mouse_cursor: Cursor = .{};
+        var mouse_row_end = false;
         // from the click to the mouse, so that the primary cursor, the last
         // one, is on the row of the mouse
         var r = anchor_row;
         while (true) : (r = if (mouse_row > r) r + 1 else r - 1) {
             const part = parts[r - first_row];
             const end_col = @min(part.mouse_col, part.row_end);
-            if (r == mouse_row) mouse_cursor = .{ .row = part.line, .col = end_col, .target = end_col };
+            // at the end of a row that the line goes on from: shown there
+            const at_end = !part.last and end_col == part.row_end;
+            const screen_x: ?CurSel.ScreenX = if (at_end)
+                .{ .x = part.x + (end_col - part.begin_col), .row = part.line, .col = end_col, .row_end = true, .root = @intFromPtr(root) }
+            else
+                null;
+            if (r == mouse_row) {
+                mouse_cursor = .{ .row = part.line, .col = end_col, .target = end_col };
+                mouse_row_end = at_end;
+            }
             const in_rectangle = if (right_x > left_x) part.row_end > part.left_col else part.row_end >= part.left_col;
             if (in_rectangle) {
                 const begin_col = @min(part.anchor_col, part.row_end);
@@ -5298,6 +5343,7 @@ pub const Editor = struct {
                 (self.cursels.addOne(self.allocator) catch return).* = .{
                     .cursor = end,
                     .selection = if (begin.eql(end)) null else .{ .begin = begin, .end = end },
+                    .screen_x = screen_x,
                 };
             }
             if (r == mouse_row) break;
@@ -5309,7 +5355,7 @@ pub const Editor = struct {
         self.rectangle_cursels = self.cursels.items.len;
         self.selection_mode = .char;
         if (self.drag_no_scroll) return;
-        const dest = self.clamped_view(mouse_cursor, false, true, 0);
+        const dest = self.clamped_view(mouse_cursor, mouse_row_end, true, 0);
         self.update_scroll_dest_abs(dest.row, now);
     }
 
@@ -5324,6 +5370,11 @@ pub const Editor = struct {
         left_col: usize,
         /// where the row ends, the next row begins
         row_end: usize,
+        /// the last row of the line, which ends where the line does
+        last: bool = false,
+        /// where the row begins, on the screen and in the line
+        x: usize = 0,
+        begin_col: usize = 0,
     };
 
     /// Move the columns of `parts`, rows of buffer line `line` in order, to
@@ -7538,18 +7589,42 @@ pub const Editor = struct {
     }
     pub const scroll_down_meta: Meta = .{ .description = "Scroll down", .arguments = &.{.integer} };
 
+    /// The view one screen row up or down at once, with wrapping
+    fn scroll_screen_row(self: *Self, direction: RowDirection) void {
+        self.sync_scroll_anims();
+        const top = self.top_row();
+        const row = switch (direction) {
+            .up => top -| 1,
+            .down => @min(top + 1, self.max_view_row()),
+        };
+        self.set_top_row(row);
+        self.scroll_anim.jump_to(.at(row));
+    }
+
     pub fn move_scroll_up(self: *Self, ctx: Context) Result {
         const root = try self.buf_root();
-        self.with_cursors_const_repeat(root, move_cursor_up, ctx) catch {};
-        self.view.move_up() catch {};
+        // by screen rows with wrapping
+        if (self.wrap_map() != null) {
+            self.move_screen_rows(root, .up, false, repeat_count(ctx));
+            self.scroll_screen_row(.up);
+        } else {
+            self.with_cursors_const_repeat(root, move_cursor_up, ctx) catch {};
+            self.view.move_up() catch {};
+        }
         self.clamp(ctx.now);
     }
     pub const move_scroll_up_meta: Meta = .{ .description = "Move and scroll up", .arguments = &.{.integer} };
 
     pub fn move_scroll_down(self: *Self, ctx: Context) Result {
         const root = try self.buf_root();
-        self.with_cursors_const_repeat(root, move_cursor_down, ctx) catch {};
-        self.view.move_down(root) catch {};
+        // by screen rows with wrapping
+        if (self.wrap_map() != null) {
+            self.move_screen_rows(root, .down, false, repeat_count(ctx));
+            self.scroll_screen_row(.down);
+        } else {
+            self.with_cursors_const_repeat(root, move_cursor_down, ctx) catch {};
+            self.view.move_down(root) catch {};
+        }
         self.clamp(ctx.now);
     }
     pub const move_scroll_down_meta: Meta = .{ .description = "Move and scroll down", .arguments = &.{.integer} };
@@ -7841,16 +7916,28 @@ pub const Editor = struct {
 
     pub fn select_scroll_up(self: *Self, ctx: Context) Result {
         const root = try self.buf_root();
-        try self.with_selections_const_repeat(root, move_cursor_up, ctx);
-        self.view.move_up() catch {};
+        // by screen rows with wrapping
+        if (self.wrap_map() != null) {
+            self.move_screen_rows(root, .up, true, repeat_count(ctx));
+            self.scroll_screen_row(.up);
+        } else {
+            try self.with_selections_const_repeat(root, move_cursor_up, ctx);
+            self.view.move_up() catch {};
+        }
         self.clamp(ctx.now);
     }
     pub const select_scroll_up_meta: Meta = .{ .description = "Select and scroll up", .arguments = &.{.integer} };
 
     pub fn select_scroll_down(self: *Self, ctx: Context) Result {
         const root = try self.buf_root();
-        try self.with_selections_const_repeat(root, move_cursor_down, ctx);
-        self.view.move_down(root) catch {};
+        // by screen rows with wrapping
+        if (self.wrap_map() != null) {
+            self.move_screen_rows(root, .down, true, repeat_count(ctx));
+            self.scroll_screen_row(.down);
+        } else {
+            try self.with_selections_const_repeat(root, move_cursor_down, ctx);
+            self.view.move_down(root) catch {};
+        }
         self.clamp(ctx.now);
     }
     pub const select_scroll_down_meta: Meta = .{ .description = "Select and scroll down", .arguments = &.{.integer} };

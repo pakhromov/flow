@@ -185,7 +185,10 @@ fn update(self: *Self) !void {
     }
     for (editor.cursels.items) |*maybe_cursel| if (maybe_cursel.*) |*cursel| {
         const kind: Kind = if (cursel == primary) .primary else .secondary;
-        self.add_range(kind, .{ .begin = cursel.cursor, .end = cursel.cursor }, lines);
+        // the row it is drawn on, the end of the row before at the end of a
+        // selection to the end of a row
+        const row = editor.text_row_of(cursel.cursor) - @intFromBool(editor.at_row_end(cursel));
+        self.add_rows(kind, row, row + 1, lines);
         if (cursel.selection) |sel| self.add_range(kind, normalized(sel), lines);
     };
 
@@ -203,10 +206,19 @@ fn update(self: *Self) !void {
 
 /// `lines` are the rows of the whole text, see Editor.top_row
 fn add_range(self: *Self, kind: Kind, sel: Buffer.Selection, lines: usize) void {
+    // the screen rows it is on, with wrapping parts of a line
+    const begin = self.editor.text_row_of(sel.begin);
+    const end_row = self.editor.text_row_of(sel.end);
+    // a selection that ends where a row begins does not reach into that row
+    const ends_at_row_begin = !sel.end.eql(sel.begin) and
+        (sel.end.col == 0 or self.editor.text_row_of(.{ .row = sel.end.row, .col = sel.end.col - 1 }) != end_row);
+    self.add_rows(kind, begin, @max(begin + 1, if (ends_at_row_begin) end_row else end_row + 1), lines);
+}
+
+/// Mark rows `begin` up to `end` of the whole text, which has `lines` rows
+fn add_rows(self: *Self, kind: Kind, begin: usize, end_: usize, lines: usize) void {
     const events = self.events[@backingInt(kind) - 1].items;
-    const begin = self.editor.text_row_of_line(sel.begin.row);
-    const end_line = @max(sel.begin.row + 1, sel.end.row + @intFromBool(sel.end.col > 0));
-    const end = @min(@max(begin + 1, self.editor.text_row_of_line(end_line)), lines);
+    const end = @min(end_, lines);
     if (begin >= end) return;
     const positions = events.len - 1;
     events[project(begin, positions, lines)] += 1;
@@ -232,6 +244,9 @@ fn cursels_eql(a: []const ?CurSel, b: []const ?CurSel) bool {
         };
         const y = b_ orelse return false;
         if (!x.cursor.eql(y.cursor)) return false;
+        // with wrapping a cursor at the end of a row is marked on that row,
+        // at the same position otherwise on the next one
+        if (!std.meta.eql(x.screen_x, y.screen_x)) return false;
         if ((x.selection == null) != (y.selection == null)) return false;
         if (x.selection) |sel| if (!sel.eql(y.selection.?)) return false;
     }

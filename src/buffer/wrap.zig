@@ -205,10 +205,13 @@ pub fn count_rows(root: Buffer.Root, first: usize, opts: Options, metrics: Buffe
 /// The row of `rows` (of one line) that shows column `col`: a column where
 /// a row begins is shown at the beginning of that row
 pub fn row_of_col(rows: []const Row, col: usize) usize {
-    var i: usize = rows.len;
-    while (i > 1) {
-        i -= 1;
-        if (rows[i].begin_col <= col) return i;
+    // the last row that begins at or before the column, by halving, for the
+    // many rows of a long line
+    var lo: usize = 0;
+    var hi: usize = rows.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (rows[mid].begin_col <= col) lo = mid + 1 else hi = mid;
     }
-    return 0;
+    return lo -| 1;
 }
