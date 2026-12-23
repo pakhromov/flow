@@ -224,7 +224,7 @@ const Tab = struct {
         const s = t.strip.style;
         const plane = btn.plane;
         const icon_ = icon(info);
-        const len_icon = if (icon_.len > 0) plane.egc_chunk_width(icon_, 0, 1) + 2 else 0;
+        const len_icon = if (icon_.len > 0) plane.egc_chunk_width(icon_, 0, 1) + 1 + plane.egc_chunk_width(s.padding_center, 0, 1) else 0;
         const len = plane.egc_chunk_width(info.label, 0, 1) + len_icon;
         return .{ .static = len + tab_render.chrome_width(plane, s, info.active, indicator_width(plane, s)) };
     }

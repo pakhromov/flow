@@ -59,9 +59,9 @@ inset: Inset = .{},
 /// the cells to show before and after the widget that follow brings into
 /// view, as the opaque part of the view, see scroll_into_view
 follow_margin: Inset = .{},
-/// pixels per second that follow scrolls at, whatever the distance and the
-/// time since the last scroll; null for the speed of any other scroll
-follow_speed: ?f64 = null,
+/// how follow scrolls, .fixed or .duration for the same whatever the time
+/// since the last scroll
+follow_speed: SpeedFrom = .destination,
 
 pub const Inset = struct {
     head: usize = 0,
@@ -277,8 +277,8 @@ fn clamp_scroll(self: *const Self, px: i32) i32 {
 /// What the speed of an animation to a position is taken from: the
 /// position, the one asked for before it is kept within the content, so
 /// that a scroll cut short at an end of it goes as fast as the others, or
-/// a speed of its own in pixels per second
-pub const SpeedFrom = union(enum) { destination, request, fixed: f64 };
+/// a speed of its own in pixels per second, or the seconds to get there in
+pub const SpeedFrom = union(enum) { destination, request, fixed: f64, duration: f64 };
 
 pub fn scroll_to_px(self: *Self, px: i32, speed_from: SpeedFrom) void {
     const v = self.clamp_scroll(px);
@@ -293,15 +293,21 @@ pub fn scroll_to_px(self: *Self, px: i32, speed_from: SpeedFrom) void {
     const speed = self.animation_speed;
     self.scroll_dest_px = v;
     self.update_animation_speed(switch (speed_from) {
-        .destination, .fixed => v,
+        .destination, .fixed, .duration => v,
         .request => px,
     });
-    // a destination further on in the same direction does not slow it down
-    // either, but a speed of its own is always that speed
-    if (speed_from == .fixed)
-        self.animation_speed = speed_from.fixed
-    else if (moving and same_direction)
-        self.animation_speed = @max(self.animation_speed, speed);
+    switch (speed_from) {
+        // a destination further on in the same direction does not slow it down either
+        .destination, .request => if (moving and same_direction) {
+            self.animation_speed = @max(self.animation_speed, speed);
+        },
+        // but a speed or a time of its own is always that
+        .fixed => |px_per_s| self.animation_speed = px_per_s,
+        .duration => |seconds| {
+            const distance: f64 = @floatFromInt(@abs(v - self.scroll_px));
+            self.animation_speed = distance / seconds;
+        },
+    }
     // from here, now
     if (!moving) {
         self.animation_pos = @floatFromInt(self.scroll_px);
@@ -438,7 +444,7 @@ pub fn scroll_into_view(self: *Self, w: Widget) void {
     const from = self.scroll_dest_px;
     const before: i32 = @intCast(self.follow_margin.head);
     const after: i32 = @intCast(self.follow_margin.tail);
-    const speed: SpeedFrom = if (self.follow_speed) |px_per_s| .{ .fixed = px_per_s } else .destination;
+    const speed = self.follow_speed;
     const margin_start = @max(0, start - before * cell);
     const margin_end = @min(self.content_px(), end + after * cell);
     if (margin_end - margin_start <= view) {

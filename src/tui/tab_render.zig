@@ -175,7 +175,9 @@ fn render_content(plane: *Plane, s: *const Style, theme: *const Widget.Theme, ho
         _ = plane.putstr(c.icon) catch {};
         if (c.icon_color) |_|
             plane.set_style(.{ .fg = fg });
-        _ = plane.putstr("  ") catch {};
+        // the second cell of the icon
+        _ = plane.putstr(" ") catch {};
+        _ = plane.putstr(s.padding_center) catch {};
     }
     _ = plane.putstr(c.label) catch {};
     if (c.slot) render_slot(plane, s, theme, hover, c, &hit);

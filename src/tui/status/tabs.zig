@@ -30,6 +30,8 @@ const @"style.config" = struct {
     padding_fg_transparent: bool = true,
     padding_left: usize = 2,
     padding_right: usize = 1,
+    /// between the file type icon, which takes two cells, and the label
+    padding_center: []const u8 = "",
 
     clean_indicator: []const u8 = " ",
     clean_indicator_fg: ?colors = null,
@@ -250,6 +252,8 @@ pub const TabBar = struct {
     place_next: Placement = .atend,
     /// the tab being dragged, which is dropped where editor_drop is on release
     dragging_ref: ?Buffer.Ref = null,
+    /// the tab clicked to show it, until it is, see scroll_active_into_view
+    clicked_ref: ?Buffer.Ref = null,
     /// the shown buffer of the tab being dragged that moved to another split:
     /// it is shown there when the drag ends, as opening it there while dragging
     /// would end the drag
@@ -452,11 +456,24 @@ pub const TabBar = struct {
             const fade = self.tab_style.clipping_fade_cells;
             const before, const after = self.separator_widths(view, tab.widget);
             scroll.follow_margin = .{ .head = fade + before, .tail = fade + after };
-            // always as fast as a wheel click after a pause
+            // a clicked tab as fast as a wheel click after a pause, one shown
+            // in any other way in the time of it, however far it is
+            const token = @backingInt(tab.buffer_ref);
+            const clicked = self.clicked_ref == tab.buffer_ref;
+            if (clicked) self.clicked_ref = null;
             const cell_w: f64 = @floatFromInt(@max(1, self.plane.cell_x()));
             const max_lag_s: f64 = @as(f64, @floatFromInt(@max(1, tui.config().animation_max_lag))) / std.time.ms_per_s;
-            scroll.follow_speed = cell_w * tab_scroll_step_cells / max_lag_s;
-            scroll.follow(@backingInt(tab.buffer_ref), tab.widget);
+            const click_speed = cell_w * tab_scroll_step_cells / max_lag_s;
+            const revealing = token == scroll.follow_token and scroll.scroll_px != scroll.scroll_dest_px;
+            scroll.follow_speed = if (clicked)
+                .{ .fixed = click_speed }
+            else if (revealing)
+                // the tab moved while it is being revealed, on at the speed it
+                // goes, which is next to none when it had only a little to go
+                .{ .fixed = @max(scroll.animation_speed, click_speed) }
+            else
+                .{ .duration = max_lag_s };
+            scroll.follow(token, tab.widget);
         }
     }
 
@@ -1484,6 +1501,7 @@ const Tab = struct {
                 tp.self_pid().send(.{ "cmd", "save_buffer", .{buffer.get_file_path()} }) catch {};
                 return;
             };
+            self.tabbar.clicked_ref = self.buffer_ref;
             tp.self_pid().send(.{ "cmd", "navigate", .{ .file = buffer.get_file_path() } }) catch {};
         }
     }
@@ -1530,13 +1548,26 @@ const Tab = struct {
             var box = Widget.Box.from(btn.plane);
             box.y = @intCast(@max(pos.y, anchor.y) - anchor.y);
             box.x = @intCast(@max(pos.x, anchor.x) - anchor.x);
+            // in shared mode a separator on both sides, those it does not
+            // draw in the tab bar added around it
+            const shared = self.tab_style.tab_mode == .shared;
+            const width = self.tabbar.boundary_width(btn.plane);
+            const add_left: usize = if (shared and !self.boundaries.left) width else 0;
+            const add_right: usize = if (shared and !self.boundaries.right) width else 0;
+            // the text where it is, the separator added on the left cut off
+            // at the left edge of the screen
+            const shown_left = @min(add_left, box.x);
+            const clipped_left = add_left - shown_left;
+            box.x -= shown_left;
+            box.w += shown_left + add_right;
             const xoffset, const yoffset = if (btn.drag_pos_offset) |offset| .{ offset.x, offset.y } else .{ 0, 0 };
             if (tui.top_layer(box, xoffset, yoffset, .solid)) |top_layer_| {
                 var top_layer = top_layer_;
-                const hit = self.render_tab(&top_layer, btn.opts.label, .{ .active = self.is_active(), .dragging = true }, theme);
+                const left_space = if (shared) width - clipped_left else 0;
+                const hit = self.render_tab(&top_layer, btn.opts.label, .{ .active = self.is_active(), .dragging = true }, theme, left_space);
                 self.close_pos = hit.close_pos;
                 self.save_pos = hit.save_pos;
-                self.draw_floating_boundaries(&top_layer, theme);
+                self.draw_floating_boundaries(&top_layer, theme, clipped_left == 0);
                 tui.rdr().request_mouse_cursor_pointer(true);
             }
         } else {
@@ -1544,7 +1575,7 @@ const Tab = struct {
                 .hover = btn.hover,
                 .active = self.is_active(),
                 .focused = self.is_focused(),
-            }, theme);
+            }, theme, if (self.boundaries.left) self.tabbar.boundary_width(btn.plane) else 0);
             self.close_pos = hit.close_pos;
             self.save_pos = hit.save_pos;
         }
@@ -1569,7 +1600,8 @@ const Tab = struct {
         };
     }
 
-    fn render_tab(self: *@This(), plane: *Plane, label: []const u8, state: tab_render.State, theme: *const Widget.Theme) tab_render.Hit {
+    /// with `left_space` columns before it for the shared separator on its left
+    fn render_tab(self: *@This(), plane: *Plane, label: []const u8, state: tab_render.State, theme: *const Widget.Theme, left_space: usize) tab_render.Hit {
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
         const buffer_ = buffer_manager.buffer_from_ref(self.buffer_ref);
         const is_dirty = if (buffer_) |buffer| buffer.is_dirty() else false;
@@ -1582,7 +1614,7 @@ const Tab = struct {
             .slot = self.tab_style.show_indicators,
             .left_cap = caps and (!self.boundaries.first or self.tab_style.first_tab_left_separator),
             .right_cap = caps,
-            .left_space = if (self.boundaries.left) self.tabbar.boundary_width(plane.*) else 0,
+            .left_space = left_space,
             .own_fill = !caps,
         };
         if (self.tab_style.file_type_icon) if (buffer_) |buffer| if (buffer.file_type_icon) |icon| {
@@ -1592,10 +1624,10 @@ const Tab = struct {
         return tab_render.render(plane, self.tab_style, theme, state, content);
     }
 
-    /// The shared separators of the tab where it floats while dragged, with
-    /// the bar on both sides, in the colors it is drawn in then, selected or
-    /// those of its state
-    fn draw_floating_boundaries(self: *@This(), plane: *Plane, theme: *const Widget.Theme) void {
+    /// The shared separators on both sides of the tab where it floats while
+    /// dragged, with the bar on both sides, in the colors it is drawn in then,
+    /// selected or those of its state; the left one when it is not cut off
+    fn draw_floating_boundaries(self: *@This(), plane: *Plane, theme: *const Widget.Theme, left: bool) void {
         const s = self.tab_style;
         const buffer_manager = tui.get_buffer_manager() orelse return;
         const state_bg: ?colors = switch (indicator_for(buffer_manager.buffer_from_ref(self.buffer_ref))) {
@@ -1606,11 +1638,10 @@ const Tab = struct {
         };
         const floating: BoundarySide = .{ .bg = state_bg orelse s.selected_bg, .stands_out = true };
         const bar = self.tabbar.boundary_side(null, self.view);
+        if (self.tab_style.tab_mode != .shared) return;
         const width = self.tabbar.boundary_width(plane.*);
-        if (self.boundaries.left)
-            self.tabbar.draw_boundary(plane, 0, width, bar, floating, self.view, theme);
-        if (self.boundaries.right)
-            self.tabbar.draw_boundary(plane, plane.dim_x() -| width, width, floating, bar, self.view, theme);
+        if (left) self.tabbar.draw_boundary(plane, 0, width, bar, floating, self.view, theme);
+        self.tabbar.draw_boundary(plane, plane.dim_x() -| width, width, floating, bar, self.view, theme);
     }
 
     fn render_dragging(self: *@This(), plane: *Plane, theme: *const Widget.Theme) void {
@@ -1627,19 +1658,23 @@ const Tab = struct {
 
     fn layout(self: *@This(), btn: *ButtonType) Widget.Layout {
         const buffer_manager = tui.get_buffer_manager() orelse @panic("tabs no buffer manager");
-        const indicator = indicator_for(buffer_manager.buffer_from_ref(self.buffer_ref));
+        const buffer_ = buffer_manager.buffer_from_ref(self.buffer_ref);
+        const indicator = indicator_for(buffer_);
+        const icon = if (buffer_) |buffer| buffer.file_type_icon orelse "" else "";
         const active = self.is_active();
         const len = btn.plane.egc_chunk_width(btn.opts.label, 0, 1);
         const left_cap = !self.boundaries.first or self.tabbar.tab_style.first_tab_left_separator;
-        const len_padding = padding_len(btn.plane, self.tabbar.tab_style, active, indicator, left_cap);
+        const len_padding = padding_len(btn.plane, self.tabbar.tab_style, active, indicator, left_cap, icon.len > 0);
         return .{ .static = len + len_padding + self.tabbar.own_boundaries_width(btn.plane, self.boundaries) };
     }
 
     /// The columns of all but the label: as tab_render.chrome_width, without
     /// the indicator when not shown, and without the left and right
     /// separators in shared mode, or the left one when `left_cap` is false
-    fn padding_len(plane: Plane, tab_style: Style, active: bool, indicator: tab_render.Indicator, left_cap: bool) usize {
-        const len_file_icon: usize = if (tab_style.file_type_icon) 3 else 0;
+    fn padding_len(plane: Plane, tab_style: Style, active: bool, indicator: tab_render.Indicator, left_cap: bool, has_icon: bool) usize {
+        const len_file_icon: usize = if (tab_style.file_type_icon) 2 else 0;
+        // drawn only after an icon
+        const len_center = if (tab_style.file_type_icon and has_icon) plane.egc_chunk_width(tab_style.padding_center, 0, 1) else 0;
         const len_close_icon = plane.egc_chunk_width(tab_style.close_icon, 0, 1);
         const len_indicator = switch (indicator) {
             .clean => 0,
@@ -1653,7 +1688,7 @@ const Tab = struct {
             (if (left_cap) plane.egc_chunk_width(left, 0, 1) else 0) + plane.egc_chunk_width(right, 0, 1)
         else
             0;
-        return len_file_icon + len_slot + len_padding + len_caps;
+        return len_file_icon + len_center + len_slot + len_padding + len_caps;
     }
 
     fn name_from_buffer(buffer: *Buffer) []const u8 {
