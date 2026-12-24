@@ -349,6 +349,9 @@ pub const Editor = struct {
     /// the buffer when the right button was pressed: an edit while dragging
     /// finishes the rectangular selection, the cursors kept would be stale
     rectangle_root: ?Buffer.Root = null,
+    /// the end of the line that goes on below the rectangular selection being
+    /// made, found by a walk along all of it, kept for the next drag events
+    rectangle_line_end: ?struct { line: usize, col: usize } = null,
     /// the parts of the selections on the rows drawn, for drawing them, with
     /// the index of the first part of every row in selection_spans
     selection_spans: std.ArrayList(SelectionSpan) = .empty,
@@ -1643,6 +1646,8 @@ pub const Editor = struct {
 
     fn refresh_tab_width(self: *Self) void {
         self.metrics = self.plane.metrics(self.tab_width);
+        // a column, which changes with the width of tabs
+        self.rectangle_line_end = null;
         switch (self.indent_mode) {
             .spaces, .auto => {},
             .tabs => self.indent_size = self.tab_width,
@@ -5214,7 +5219,8 @@ pub const Editor = struct {
     /// the same columns on every line, one selection per line. Lines that end
     /// before the columns are left out, selections on lines that end within
     /// them stop at the end of the line and a rectangle without width gives
-    /// a cursor on every line.
+    /// a cursor on every line. When no line reaches into the columns there is
+    /// a cursor at the end of every line.
     pub fn rectangle_drag(self: *Self, y: c_int, x: c_int, now: std.Io.Timestamp) void {
         const anchor = self.rectangle_anchor orelse return;
         const root = self.buf_root() catch return;
@@ -5239,12 +5245,14 @@ pub const Editor = struct {
             (self.cursels.addOne(self.allocator) catch return).* = kept;
         const base = self.cursels.items.len;
         var mouse_col = col;
+        var beyond = true;
         // from the click to the mouse, so that the primary cursor, the last
         // one, is on the row of the mouse
         var r = @min(anchor.row, last_row);
         while (true) : (r = if (row > r) r + 1 else r - 1) {
             const line = rectangle_line(root, r, anchor.col, col, right, self.metrics);
             if (r == row) mouse_col = line.mouse_col;
+            if (line.width > left) beyond = false;
             const in_rectangle = if (right > left) line.width > left else line.width >= left;
             if (in_rectangle) {
                 const begin: Cursor = .{ .row = r, .col = line.anchor_col, .target = line.anchor_col };
@@ -5256,10 +5264,19 @@ pub const Editor = struct {
             }
             if (r == row) break;
         }
-        // every line ends before the columns: a cursor where the mouse is
         const mouse_cursor: Cursor = .{ .row = row, .col = mouse_col, .target = mouse_col };
-        if (self.cursels.items.len == base)
-            (self.cursels.addOne(self.allocator) catch return).* = .{ .cursor = mouse_cursor };
+        // every line ends before the columns: a cursor at the end of each
+        if (beyond) {
+            self.cursels.shrinkRetainingCapacity(base);
+            r = @min(anchor.row, last_row);
+            while (true) : (r = if (row > r) r + 1 else r - 1) {
+                const width = rectangle_line(root, r, anchor.col, col, right, self.metrics).width;
+                (self.cursels.addOne(self.allocator) catch return).* = .{
+                    .cursor = .{ .row = r, .col = width, .target = width },
+                };
+                if (r == row) break;
+            }
+        }
         // the rectangle can overlap the cursors kept, keys typed while dragging
         // must not see both
         self.merge_cursels() catch {};
@@ -5319,6 +5336,7 @@ pub const Editor = struct {
         const base = self.cursels.items.len;
         var mouse_cursor: Cursor = .{};
         var mouse_row_end = false;
+        var beyond = true;
         // from the click to the mouse, so that the primary cursor, the last
         // one, is on the row of the mouse
         var r = anchor_row;
@@ -5335,6 +5353,7 @@ pub const Editor = struct {
                 mouse_cursor = .{ .row = part.line, .col = end_col, .target = end_col };
                 mouse_row_end = at_end;
             }
+            if (part.row_end > part.left_col) beyond = false;
             const in_rectangle = if (right_x > left_x) part.row_end > part.left_col else part.row_end >= part.left_col;
             if (in_rectangle) {
                 const begin_col = @min(part.anchor_col, part.row_end);
@@ -5348,9 +5367,33 @@ pub const Editor = struct {
             }
             if (r == mouse_row) break;
         }
-        // every row ends before the columns: a cursor where the mouse is
-        if (self.cursels.items.len == base)
-            (self.cursels.addOne(self.allocator) catch return).* = .{ .cursor = mouse_cursor };
+        // every row ends before the columns: a cursor at the end of each line,
+        // also when it goes on below the rectangle
+        if (beyond) {
+            self.cursels.shrinkRetainingCapacity(base);
+            var last_line: ?usize = null;
+            r = anchor_row;
+            while (true) : (r = if (mouse_row > r) r + 1 else r - 1) {
+                const line = parts[r - first_row].line;
+                if (line != last_line) {
+                    last_line = line;
+                    // the lowest row of the line in the rectangle has the end
+                    // of the line, unless it goes on below
+                    var lowest = r - first_row;
+                    while (lowest + 1 < parts.len and parts[lowest + 1].line == line) lowest += 1;
+                    const width = if (parts[lowest].last) parts[lowest].row_end else blk: {
+                        if (self.rectangle_line_end) |end| if (end.line == line) break :blk end.col;
+                        const col = rectangle_line(root, line, 0, 0, std.math.maxInt(usize), self.metrics).width;
+                        self.rectangle_line_end = .{ .line = line, .col = col };
+                        break :blk col;
+                    };
+                    (self.cursels.addOne(self.allocator) catch return).* = .{
+                        .cursor = .{ .row = line, .col = width, .target = width },
+                    };
+                }
+                if (r == mouse_row) break;
+            }
+        }
         self.merge_cursels() catch {};
         self.rectangle_cursels = self.cursels.items.len;
         self.selection_mode = .char;
@@ -5450,6 +5493,7 @@ pub const Editor = struct {
     /// none when it replaces them
     pub fn keep_rectangle_base(self: *Self, keep: bool) error{OutOfMemory}!void {
         self.rectangle_root = self.buf_root() catch null;
+        self.rectangle_line_end = null;
         self.rectangle_base.clearRetainingCapacity();
         if (self.rectangle_base_arena) |*arena| {
             // the cursors kept by the last rectangular selection share the
