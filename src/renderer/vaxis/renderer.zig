@@ -635,8 +635,9 @@ fn process_detailed_mouse(self: *Self, m: kitty_input.Mouse) Error!void {
     }
 }
 
-fn process_detailed_scroll(self: *Self, m: kitty_input.Mouse, coord: MouseEvent.Coord, mods: MouseEvent.Modifiers) Error!void {
+fn process_detailed_scroll(self: *Self, m: kitty_input.Mouse, coord_: MouseEvent.Coord, mods: MouseEvent.Modifiers) Error!void {
     const dispatch = self.dispatch_mouse orelse return;
+    const coord = self.deliver_coord(.motion, coord_);
     // dx ; dy ; unit ; source ; phase ; flags
     const dx, const dy, const unit, const source, const phase, const flags = m.extra;
     const pixels = unit == 2;
@@ -935,8 +936,26 @@ fn sync_mod_state(self: *Self, keypress: u32, modifiers: vaxis.Key.Modifiers) !v
     self.mods = modifiers;
 }
 
-fn send_mouse(self: *Self, event: MouseEvent.Event) !void {
-    self.last_mouse = event;
+/// Where a mouse event at `coord` is delivered. The window of the terminal can
+/// extend past the cells, by less than a cell where no other one fits or by its
+/// padding, and pixel positions can be one past the last cell: events there go
+/// to the nearest cell. Drags are not moved, as dragging past an edge scrolls,
+/// nor releases further away, which are not on what is at the edge.
+fn deliver_coord(self: *const Self, type_: MouseEvent.Type, coord: MouseEvent.Coord) MouseEvent.Coord {
+    const cell = self.cell_size() orelse Layer.CellSize{ .w = 1, .h = 1 };
+    const screen = &self.vx.screen;
+    const nearest = coord.nearest_on_screen(.{ .cell_width = cell.w, .cell_height = cell.h }, screen.width, screen.height);
+    return switch (type_) {
+        .press, .motion => nearest,
+        .drag => coord,
+        .release => if (@abs(@as(i64, coord.x) - nearest.x) <= cell.w and @abs(@as(i64, coord.y) - nearest.y) <= cell.h) nearest else coord,
+    };
+}
+
+fn send_mouse(self: *Self, event_: MouseEvent.Event) !void {
+    self.last_mouse = event_;
+    var event = event_;
+    event[2] = self.deliver_coord(event[0], event[2]);
     const coord = event[2];
     const mouse_msg = try self.fmtmsg(event);
     switch (event[0]) {

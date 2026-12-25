@@ -235,6 +235,16 @@ pub const Coord = struct {
         };
     }
 
+    /// The nearest position inside a screen of `cols` by `rows` cells
+    pub fn nearest_on_screen(self: @This(), geom: Geometry, cols: u16, rows: u16) Coord {
+        const width = @as(i32, cols) * @max(1, geom.cell_width);
+        const height = @as(i32, rows) * @max(1, geom.cell_height);
+        return .{
+            .x = std.math.clamp(self.x, 0, @max(1, width) - 1),
+            .y = std.math.clamp(self.y, 0, @max(1, height) - 1),
+        };
+    }
+
     /// Like `to_cell`, but rounds horizontally to the nearest cell boundary
     /// Used for beam cursor placement
     pub fn to_cell_nearest_x(self: @This(), geom: Geometry) Cell {
@@ -321,6 +331,18 @@ test "cbor round-trip preserves every field" {
         try expectEqual(ev.@"2".y, decoded.@"2".y);
         try expectEqual(ev.@"3", decoded.@"3");
     }
+}
+
+test "nearest_on_screen moves positions past the edges to the cells at the edges" {
+    const geom: Geometry = .{ .cell_width = 10, .cell_height = 20 };
+    const cases = [_][2]Coord{
+        .{ .{ .x = 0, .y = 0 }, .{ .x = 0, .y = 0 } },
+        .{ .{ .x = 799, .y = 479 }, .{ .x = 799, .y = 479 } },
+        .{ .{ .x = 800, .y = 480 }, .{ .x = 799, .y = 479 } },
+        .{ .{ .x = -1, .y = 495 }, .{ .x = 0, .y = 479 } },
+        .{ .{ .x = std.math.maxInt(i32), .y = std.math.minInt(i32) }, .{ .x = 799, .y = 0 } },
+    };
+    for (cases) |case| try std.testing.expectEqualDeep(case[1], case[0].nearest_on_screen(geom, 80, 24));
 }
 
 test "scroll cbor round-trip preserves every field" {
