@@ -42,6 +42,10 @@ cache_storage: *GraphemeCache.Storage,
 targets: std.ArrayList(Layer.Target) = .empty,
 crash_cleanup: ?crash.CleanupHandle = null,
 last_cursor: ?LastCursor = null,
+/// where the terminal cursor was last shown, it stays there while it is hidden
+shown_cursor: ?LastCursor = null,
+/// a frame without a cursor, see `render_hidden_cursor`
+hidden_buffer: std.Io.Writer.Allocating,
 
 no_alternate: bool,
 config_enable_terminal_cursor: bool,
@@ -134,6 +138,7 @@ pub fn init(allocator: std.mem.Allocator, handler_ctx: *anyopaque, no_alternate:
         .input_buffer = .init(allocator),
         .bracketed_paste_buffer = .init(allocator),
         .smooth_buffer = .init(allocator),
+        .hidden_buffer = .init(allocator),
         .handler_ctx = handler_ctx,
         .logger = log.logger(log_name),
         .loop = undefined,
@@ -153,6 +158,7 @@ pub fn deinit(self: *Self) void {
     self.tty.deinit();
     self.allocator.free(self.tty_buffer);
     self.smooth_buffer.deinit();
+    self.hidden_buffer.deinit();
     self.bracketed_paste_buffer.deinit();
     self.paste_queries.deinit(self.allocator);
     self.input_buffer.deinit();
@@ -237,6 +243,7 @@ pub fn render(self: *Self, focused: bool) !?i64 {
         .col = self.vx.screen.cursor.col,
         .shape = self.vx.screen.cursor_shape,
     } else null;
+    if (self.last_cursor) |cursor| self.shown_cursor = cursor;
     const tty = self.tty.writer();
     self.smooth_buffer.clearRetainingCapacity();
     const cell_h: u16 = if (self.cell_size()) |size| size.h else 1;
@@ -248,7 +255,10 @@ pub fn render(self: *Self, focused: bool) !?i64 {
     }
     // vaxis ends its own synchronized update and flushes when it draws cells,
     // which ends this one too, and writes nothing otherwise
-    try self.vx.render(tty);
+    if (self.last_cursor == null and self.shown_cursor != null and self.vx.state.alt_screen)
+        try self.render_hidden_cursor(tty, self.shown_cursor.?)
+    else
+        try self.vx.render(tty);
     if (tty.buffered().len > 0) {
         if (scrolled) try tty.writeAll(vaxis.ctlseqs.sync_reset);
         try tty.flush();
@@ -256,6 +266,24 @@ pub fn render(self: *Self, focused: bool) !?i64 {
     frame.reset_cursors();
     self.targets.clearRetainingCapacity();
     return null;
+}
+
+/// Draw a frame without a cursor. vaxis leaves the hidden cursor after the last
+/// cell it drew, usually at the right edge of the screen, and kitty's cursor
+/// trail follows it there. So it is moved back to where it was last shown,
+/// before the end of the synchronized update, so it is never seen elsewhere.
+fn render_hidden_cursor(self: *Self, tty: *std.Io.Writer, cursor: LastCursor) !void {
+    self.hidden_buffer.clearRetainingCapacity();
+    try self.vx.render(&self.hidden_buffer.writer);
+    const drawn = self.hidden_buffer.written();
+    // nothing changed
+    if (drawn.len == 0) return;
+    const sync_reset = vaxis.ctlseqs.sync_reset;
+    const cells = if (std.mem.endsWith(u8, drawn, sync_reset)) drawn[0 .. drawn.len - sync_reset.len] else drawn;
+    try tty.writeAll(cells);
+    try tty.print(vaxis.ctlseqs.cup, .{ cursor.row + 1, cursor.col + 1 });
+    try tty.writeAll(sync_reset);
+    try tty.flush();
 }
 
 fn compose_frame(self: *Self) compose.Frame {
