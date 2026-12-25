@@ -613,8 +613,9 @@ fn process_detailed_mouse(self: *Self, m: kitty_input.Mouse) Error!void {
             }
             try self.send_mouse(.{ .press, button, coord, mods });
         },
-        // motion, a drag while a button is held down
-        3 => {
+        // motion, a drag while a button is held down, or the mouse entered the
+        // window, also without moving, as when switching to its workspace
+        3, 5 => {
             const held: MouseEvent.Button = if (m.buttons & 1 != 0)
                 .left
             else if (m.buttons & 2 != 0)
